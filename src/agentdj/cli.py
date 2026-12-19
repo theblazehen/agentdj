@@ -11,6 +11,7 @@ import time
 from pathlib import Path
 from typing import Any
 
+from agentdj import __version__
 from agentdj import config as cfgmod
 from agentdj.api import ApiError, Client
 from agentdj.wakes import mmss
@@ -136,6 +137,7 @@ QUERY_HELP = 'search query, or an 11-character videoId (one starting with "-" go
 
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(prog="agentdj", description="agent DJ daemon and its command line")
+    ap.add_argument("--version", action="version", version=f"agentdj {__version__}")
     ap.add_argument("--socket", help="daemon API socket (default from config)")
     sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("daemon", help="run the daemon in the foreground")

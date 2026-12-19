@@ -1,23 +1,60 @@
 # agentdj
 
-A local daemon that plays music one track ahead, senses what the listener is doing (keyboard and
-mouse activity, focused window, webcam, room sound, typing topic), and wakes an agent to pick the
-next song. The agent can be any MCP client or a person at the command line. Skips, likes and focus
-feed a per-track reward and a bandit over music lanes.
+An AI agent as your DJ. agentdj is a local daemon that plays music one track ahead and watches how
+you are doing: keyboard and mouse activity, the focused window, your face and posture on the
+webcam, sound in the room, and what you are typing about. When a pick is due it wakes your agent
+with a summary of how the last track went, and the agent queues the next song over MCP or the
+command line. Skips, likes and focus feed a per-track reward and a bandit over music lanes, so the
+agent has numbers to learn from, not only your complaints.
 
-Linux only. The player is mpv, the catalog is YouTube Music, the window sensor reads Hyprland.
-Design notes: [docs/design.md](docs/design.md).
+Status: v0.1, alpha. Linux only: the player is mpv, the catalog is YouTube Music, and the window
+sensor reads Hyprland.
+
+## What the agent sees
+
+Each wake is one line. A `track` wake, trimmed:
+
+```text
+WAKE track | now: Empty — Letdown. (3:33). Queue the next one.
+|| now's music: relaxed 0.72 sad 0.65 acoustic 0.64 … | valence 4.4 arousal 5.1 (1-9) | 142bpm E minor …
+   | vocals 87% from 12s | Alternative Rock 0.1, Pop Rock 0.09 | themes love, sad, ballad | lyrics 95/min
+|| prev: Hell As Well — We Three [agent pick] heard 3:12/3:11 ended=natural
+   | keys/min 1.0 clicks/min 3.0 idle 0.47 | firefox 100%
+   | face 67% smile 0.017 frown 0.038 … | body 0.91 neck 0.37 (vs today: neck height p87, closeness p17)
+   | room speech 0.06 laugh 0.0 sing 0.0 mic -38.6dB | looking at {'HDMI-A-1': 0.76, 'DP-6': 0.18} …
+```
+
+Other wakes cover a track starting, the first minute of a probe, the queue running dry, a pause,
+you leaving or coming back, explicit feedback ("too screechy"), a failed load, and anything a
+sensor raises, such as music talk overheard in the room.
+
+## Privacy
+
+agentdj reads your keyboard, camera and microphone, so here is exactly what happens to that data.
+
+- **Stored** in a SQLite file (`~/.local/share/agentdj/agentdj.db`): every 10 s, the numbers each
+  sensor reports. Each sensor declares per field whether it is kept, kept for two days and then only
+  as per-track averages, or never written. A field's retention can be tightened later, never
+  loosened.
+- **Never stored**: camera frames, audio, and typed text. Once a minute, typed text becomes an
+  embedding, a few topic words, concept scores and counts, and the text is dropped. The database has
+  no column that can hold it, and it never appears in logs or wakes.
+- **Kept for six hours**: text a sensor adds to a wake, such as a line overheard by the room
+  recorder.
+- **Sent off the machine**: searches and stream requests to YouTube Music, model downloads on first
+  use, and every wake to your agent. If your agent runs on a hosted model, the wake text (track
+  summaries, window titles, overheard lines) goes to that provider.
 
 ## Install
 
-Needs Python 3.12 or newer and `mpv` on the PATH. From a checkout:
+Needs Python 3.12 or newer and `mpv` on the PATH.
 
 ```sh
-uv tool install .                          # core: player, catalog, CLI, MCP server
-uv tool install '.[face,audio,typing]'     # with sensor extras
+uv tool install 'agentdj[face,audio,typing] @ git+https://github.com/theblazehen/agentdj'
 ```
 
-For development, `uv sync` (add `--extra face` etc. for the sensors you want).
+Leave out the extras you don't want; the core alone runs the player, the catalog, the CLI and the
+MCP server.
 
 | extra | for | also needs |
 |---|---|---|
@@ -25,14 +62,22 @@ For development, `uv sync` (add `--extra face` etc. for the sensors you want).
 | `face` | `face` sensor (and contrib `gaze`, `heartrate`) | a webcam, `ffmpeg` |
 | `audio` | `mic` and `playback` sensors | PipeWire (`pw-record`) |
 | `typing` | `typing` sensor | the `input` sensor |
-| `analyze` | track analysis with Essentia (Python 3.12) | `ffmpeg`, the Essentia model files |
-| `mcp` | nothing extra; kept so `agentdj[mcp]` installs | |
+| `analyze` | track analysis with Essentia (Python 3.12 only) | `ffmpeg`, the Essentia model files |
 
-Sensor models (mediapipe, YAMNet, HSEmotion, gaze) are downloaded on first use into
-`~/.local/share/agentdj/models`, or the `models` directory set for that sensor. The Essentia
+Sensor models are downloaded on first use into `~/.local/share/agentdj/models`. The Essentia
 analyzer expects the MTG model files (`discogs-effnet-bs64-1.pb`, the heads listed in
 `agentdj/analyzers/essentia.py`, `msd-musicnn-1.pb`, `emomusic-msd-musicnn-2.pb`) in
-`[analyzer.essentia] models`; without them analysis is off.
+`[analyzer.essentia] models`; without them, analysis is off.
+
+## Quick start
+
+```sh
+agentdj daemon &                           # starts mpv and the sensors
+agentdj queue "teardrop massive attack"    # the first pick
+agentdj wait                               # blocks until the next wake
+```
+
+Then [connect an agent](#connect-an-agent), or keep answering wakes yourself.
 
 ## Configure
 
@@ -53,7 +98,7 @@ args = []                # extra mpv arguments, e.g. an MPRIS script
 
 [catalog.ytmusic]
 cookies_from_browser = "firefox"   # yt-dlp reads cookies to get past YouTube's bot check
-ytdlp_command = "yt-dlp"           # optional: run this yt-dlp binary (e.g. a distro build with the JS challenge solver) instead of the library
+ytdlp_command = "yt-dlp"           # optional: run this yt-dlp binary instead of the library
 auth = ""                          # optional ytmusicapi browser.json
 
 [analyzer.essentia]
@@ -64,37 +109,13 @@ notes = "~/.local/share/agentdj/notes.md"   # served to agents as a resource
 
 [retention]
 aggregated_days = 2
-sensor_text_h = 6   # sensor text in wakes (room transcript lines): delivered, then removed
+sensor_text_h = 6
 
 [wakes]
 early_tags = ["probe", "explore"]   # tags whose early read (1 min in) wakes the agent
 ```
 
-Contrib plugins (`gaze`, `room`, `phone`, `heartrate`) are enabled the same way, by name in
-`[sensors] enabled`, and configured in `[sensors.<name>]` (`room` needs `host` and `path`, `phone`
-needs `model`).
-
-Any executable can be a sensor too: give it a `[sensors.<name>]` table with a `command` and enable
-`<name>`. It prints JSON lines (a hello declaring its fields and their retention, then readings and
-optional wakes), either as a long-running process (`mode = "stream"`) or run every `interval_s`
-(`mode = "poll"`). See [docs/exec-sensors.md](docs/exec-sensors.md) and the example
-`examples/sensors/loadavg.sh`.
-
-What is stored: every 10 s each sensor's numbers go into a SQLite database
-(`~/.local/share/agentdj/agentdj.db`). Each sensor declares per field whether it is kept (`raw`),
-kept for `aggregated_days` and then only as per-track aggregates (`aggregated`), or never written
-(`discarded`); a field's retention can be tightened later, never loosened. No camera frames or
-audio are stored. Typed text is never stored: once a minute it becomes an embedding, topic words,
-concept scores and counts, and the text is dropped. Text a sensor adds to a wake (such as a line
-overheard by the room recorder) is kept for `sensor_text_h` hours.
-
-## Run the daemon
-
-```sh
-agentdj daemon          # or: mise run daemon
-```
-
-It prints `WAKE kind | text` lines on stdout and logs on stderr. To keep it running, a user unit:
+To keep the daemon running, a user unit:
 
 ```ini
 # ~/.config/systemd/user/agentdj.service
@@ -106,20 +127,7 @@ Restart=on-failure
 WantedBy=default.target
 ```
 
-History from the `~/Projects/dj` prototype, its blocked artists included, can be imported once
-(its files are only read):
-
-```sh
-agentdj import ~/Projects/dj/data
-```
-
-The prototype counted keys/min wrongly until 2026-12-15 14:04 (local time). For its rewards on
-imported plays, leave those values out of the learner's keys/min:
-
-```toml
-[learner.bandit]
-kpm_valid_after = 1797336240  # date -d '2026-12-15 14:04' +%s, in the prototype's time zone
-```
+The daemon prints `WAKE kind | text` lines on stdout and logs on stderr.
 
 ## Use the CLI
 
@@ -133,21 +141,19 @@ agentdj similar "teardrop massive attack"
 agentdj analyze "teardrop massive attack"
 agentdj history -n 10
 agentdj like | dislike [--skip] | skip | say "too screechy"
-agentdj pause | vol -5 | now            # now: the agent skips to its pick, once that has loaded
+agentdj pause | vol -5 | now            # now: skip to the agent's pick once it has loaded
 agentdj mark "coffee"
-agentdj block "The Glitch Mob"          # never auto-pick this artist as a fallback (--remove
-                                        # unblocks; no artist lists the blocked ones)
+agentdj block "Some Artist"             # never pick this artist as a fallback (--remove unblocks)
 agentdj lanes | reward -n 15 | ntest probe-a 'probe-b*' --metric kpm
-agentdj wait --timeout 3500             # block until the next wakes; the cursor persists and
-                                        # moves only once the wakes are printed
+agentdj wait --timeout 3500             # block until the next wakes
 ```
 
-## Hook up an agent
+## Connect an agent
 
 The MCP server runs on stdio and talks to the daemon over its socket:
 
 ```sh
-agentdj mcp                    # or: mise run mcp
+agentdj mcp                    # any MCP client
 agentdj mcp --claude-channel   # also push wakes as Claude Code channel events
 ```
 
@@ -157,7 +163,7 @@ Tools: `status`, `queue`, `search`, `analyze`, `similar`, `history`, `feedback`,
 Wakes reach the agent in one of three ways:
 
 - **Any MCP client**: call the `wait` tool in a loop. It returns the new wakes, or "nothing yet"
-  after at most about five minutes, so tool deadlines never hit. Clients that handle custom
+  after at most about five minutes, so client tool deadlines never hit. Clients that handle custom
   notifications also get `notifications/agentdj/wake` with `{id, t, kind, text}`.
 - **Claude Code**: register the server with the channel flag, e.g. in `.mcp.json`:
 
@@ -167,8 +173,35 @@ Wakes reach the agent in one of three ways:
 
   and start a session with `claude --dangerously-load-development-channels server:agentdj` while
   channels are in research preview. Wakes arrive as `<channel source="agentdj" kind="...">` events.
-- **omp**: mount it for a session with `o2ctl mcp mount agentdj -- agentdj mcp`, then loop on the
-  `wait` tool. A shell-driven agent can loop on `agentdj wait` instead.
+- **Agents that run shell commands**: loop on `agentdj wait`.
+
+The notes file (`[daemon] notes`) is where the agent keeps what it has learned about your taste;
+it is served as the `agentdj://notes` resource.
+
+## Add a sensor
+
+Any executable can be a sensor. Give it a `[sensors.<name>]` table with a `command` and add
+`<name>` to `[sensors] enabled`. It prints JSON lines: a hello declaring its fields and their
+retention, then readings and optional wakes, either as a long-running process (`mode = "stream"`)
+or run every `interval_s` (`mode = "poll"`). See [docs/exec-sensors.md](docs/exec-sensors.md) and
+[examples/sensors/loadavg.sh](examples/sensors/loadavg.sh).
+
+Python plugins (sensors, players, catalogs, analyzers, learners) register through entry points;
+the contracts are in [docs/design.md](docs/design.md#plugin-contracts). The contrib sensors
+(`gaze`, `room`, `phone`, `heartrate`) are enabled by name like the built-in ones and configured in
+`[sensors.<name>]`: `room` needs `host` and `path`, `phone` needs `model`.
+
+## Models
+
+agentdj downloads or uses these models. Their licenses are separate from agentdj's.
+
+| model | used by | license |
+|---|---|---|
+| [MediaPipe](https://ai.google.dev/edge/mediapipe) face landmarker, pose landmarker, YAMNet | `face`, `mic` | Apache-2.0 |
+| [HSEmotion](https://github.com/av-savchenko/face-emotion-recognition) `enet_b0_8_va_mtl` | `face` | Apache-2.0 |
+| [MobileOne-S0 gaze](https://github.com/yakhyo/gaze-estimation) | contrib `gaze` | MIT code; trained on Gaze360, check its terms |
+| [Model2Vec](https://github.com/MinishLab/model2vec) `potion-base-8M` | `typing` | MIT |
+| [Essentia](https://essentia.upf.edu/models.html) MTG models | `analyze` | CC BY-NC-ND 4.0 (non-commercial) |
 
 ## Develop
 
@@ -178,5 +211,10 @@ mise run lint
 mise run test
 ```
 
-The tests use fake sensors, a fake player, a fake catalog and a fake mpv IPC server; one test
-starts a private `mpv --ao=null` on a generated tone when mpv is installed. No network, no devices.
+The tests use fake sensors, a fake player, a fake catalog and a fake mpv IPC server, with no
+network or devices; one test starts a muted `mpv` when it is installed. The design and its
+invariants are in [docs/design.md](docs/design.md). See [CONTRIBUTING.md](CONTRIBUTING.md).
+
+## License
+
+[AGPL-3.0-or-later](LICENSE).

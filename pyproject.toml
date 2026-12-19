@@ -3,10 +3,28 @@ name = "agentdj"
 version = "0.1.0"
 description = "A local daemon that senses what the listener is doing, plays music one track ahead, and wakes an agent to pick the next song"
 readme = "README.md"
-license = "MIT"
+license = "AGPL-3.0-or-later"
 license-files = ["LICENSE"]
+authors = [{ name = "Jasmin Le Roux", email = "theblazehen@gmail.com" }]
 requires-python = ">=3.12"
+keywords = ["music", "dj", "mcp", "agent", "mpv", "youtube-music", "sensors", "recommendation"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Environment :: Console",
+    "Intended Audience :: End Users/Desktop",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Multimedia :: Sound/Audio :: Players",
+]
 dependencies = ["ytmusicapi>=1.8", "yt-dlp>=2025.1.1"]
+
+[project.urls]
+Homepage = "https://github.com/theblazehen/agentdj"
+Repository = "https://github.com/theblazehen/agentdj"
+Issues = "https://github.com/theblazehen/agentdj/issues"
+Changelog = "https://github.com/theblazehen/agentdj/blob/main/CHANGELOG.md"
 
 [project.optional-dependencies]
 face = ["numpy", "mediapipe", "opencv-contrib-python-headless", "onnxruntime>=1.20"]
@@ -56,6 +74,9 @@ build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/agentdj", "src/agentdj_contrib"]
+
+[tool.hatch.build.targets.sdist]
+include = ["src", "tests", "docs", "examples", "README.md", "CHANGELOG.md", "LICENSE"]
 
 [tool.ruff]
 line-length = 120

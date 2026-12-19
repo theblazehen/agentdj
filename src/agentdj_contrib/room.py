@@ -49,7 +49,7 @@ class RoomSensor(BaseSensor):
         super().__init__(config)
         c = self.config
         self.host = c.get("host", "")
-        self.path = c.get("path", "/data/archiving/audiorec/{date}/transcript.jsonl")
+        self.path = c.get("path", "")  # remote JSONL path; {date} becomes YYYY-MM-DD
         self.every_s = float(c.get("every_s", 60))
         self.max_words = int(c.get("max_words", 30))
         self.talk = re.compile(c.get("music_talk", MUSIC_TALK), re.I)
@@ -113,8 +113,8 @@ class RoomSensor(BaseSensor):
         return Poll(candidates=cands, context=self.recent(now))
 
     def run(self) -> None:
-        if not self.host:
-            self.log("no host configured")
+        if not (self.host and self.path):
+            self.log("needs host and path")
             return
         while not self.stopping.is_set():
             try:

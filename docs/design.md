@@ -2,8 +2,7 @@
 
 agentdj is a local daemon that plays music one track ahead, senses what the listener is doing, and
 wakes an agent (any MCP client, or a person at the CLI) when there is a pick to make. It learns from
-skips, likes and focus. v0.1 ports the behaviour of the `~/Projects/dj` prototype onto a store,
-plugin contracts and one wake engine.
+skips, likes and focus. This document covers the store, the plugin contracts and the wake engine.
 
 ## Components
 
@@ -31,7 +30,10 @@ plugin contracts and one wake engine.
 - **Queue logic** (`agentdj.queue`): pure `plan_ahead(...)`, fallback choice, artist guard.
 - **Summaries** (`agentdj.summary`): SQL aggregations over a play's buckets, and the one-line
   format the agent reads.
-- **Importer** (`agentdj.importer`): reads the prototype's `data/*.jsonl`, never writes there.
+- **Importer** (`agentdj.importer`, `agentdj import DIR`): reads the history of the earlier `dj`
+  prototype (`data/*.jsonl`, never written to) into the store. Those plays record keys/min that
+  were counted wrongly before a cutoff; `[learner.bandit] kpm_valid_after` (a Unix time, default
+  0) leaves earlier keys/min out of the reward.
 
 The daemon loop runs every second: apply queued commands, read the player, close or open plays,
 plan the track ahead, poll sensors, step the wake engine, store wakes. Every 10 s it takes a bucket
@@ -198,8 +200,8 @@ kind are kept.
 
 Sensor text: what a sensor adds to a wake (`Poll.context`, `Candidate.detail`, such as the room
 recorder's latest line) is stored in `wakes.extra`, delivered after the wake text, left out of the
-daemon's log, and removed by `prune()` once older than `[retention] sensor_text_h` (default 6). The
-importer moves the room transcript lines of the prototype's `track` and `overheard` wakes there too.
+daemon's log, and removed by `prune()` once older than `[retention] sensor_text_h` (default 6).
+Imported room transcript lines are stored there too.
 
 Typing: characters typed are kept in memory only (`TypingTap`), capped at 20 000 characters, and
 only while a typing sensor runs: it opens the tap once its model has loaded and closes it (dropping
@@ -250,9 +252,8 @@ play changes. Thresholds come from `[wakes]`.
   (it would plan against a playlist that has changed).
 - Fallback pool: plays liked, called a banger, or heard through (>= 85 %, natural end, face >= 0.5)
   with focus (kpm >= 60 or smile >= 0.04); never anything skipped or disliked, nothing by a blocked
-  artist, alone or with others (`agentdj block`, the MCP `block` tool; the importer brings the
-  prototype's `blocked_artists.json`), not played in the last 6 h, preferably first played within
-  3 h of this hour of day.
+  artist, alone or with others (`agentdj block`, the MCP `block` tool), not played in the last 6 h,
+  preferably first played within 3 h of this hour of day.
 - A pick that fails to load (resolving fails, or the player ends this load of it in an error before
   it plays, even when the same URL played before) joins the failed set and raises `load_failed`.
 - A load is planned against the agent's pick at that moment; if the agent queues something else
@@ -302,8 +303,8 @@ and `say` is kept without a track. Only when the player has stopped do like
 and dislike go to the play that ended last (its frozen summary takes the feedback). A command the
 tick has not started within 10 s is cancelled, never applied later. A reported natural end or
 error wins over a command. When no
-report exists (the player restarted), it falls back to the prototype's heuristic (natural when
-within 15 s of the end) and records `end_reliability = "heuristic"`. Imported plays record
+report exists (the player restarted), it falls back to a heuristic (natural when within 15 s of
+the end) and records `end_reliability = "heuristic"`. Imported plays record
 `imported`. The learner scores `agent_skip`, `skipped_via_player_controls` and `error` only through
 explicit feedback.
 
@@ -341,25 +342,10 @@ rather than the `mcp` SDK: it must send unsolicited custom notifications and an 
 capability, which the SDK's typed notification API does not model. The `[mcp]` extra is kept for
 the documented install command and pulls nothing.
 
-## Deferred from the prototype
+## Not in v0.1
 
-- Webcam contact sheets and early-read stills: they store images of the listener, which the
+- Camera stills or contact sheets of the listener: they would store images, which the
   derived-only retention model does not allow.
-- `dj heard` (room transcript search): the room plugin feeds the track wake context line and
-  `overheard` wakes; a separate transcript reader is not part of v0.1.
-
-## Changed from the prototype
-
-- Fallback plays are labelled "NOT an agent pick tag=fallback" (the prototype counted them as
-  agent picks).
-- The keyboard-bug cutoff the prototype hard-coded for keys/min in the reward is the
-  `[learner.bandit] kpm_valid_after` setting (default 0; set it for imported history, see the
-  README).
-- Optional sections of the summary line (face, room, gaze, typing kind) appear when any of their
-  sensors reported, not when the row has the key.
-- Imported wakes are history (`notify = 0`) and are never delivered again.
-- Day parts for the learner: 00:00-04:59 is night (the prototype filed it under afternoon).
-- A stale entry ahead that cannot be resolved again is retried once, not every tick, and a new pick
-  replaces it.
-- The artist guard matches words of any script and two-letter names (the prototype's
-  `[a-z0-9]{3,}` refused "RØRY", "Sigur Rós", "U2").
+- Searching the room transcript: the room plugin feeds the track wake's context line and
+  `overheard` wakes only.
+- Players other than mpv, catalogs other than YouTube Music, window sensors other than Hyprland.
