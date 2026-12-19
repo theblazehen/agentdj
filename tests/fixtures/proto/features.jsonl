@@ -1,0 +1,3 @@
+{"videoId": "WMp9pKlguyo", "error": "DownloadError: transient", "t": 1797331000, "secs": 1.0}
+{"videoId": "WMp9pKlguyo", "dur": 316.0, "bpm": 100.0, "key": "A minor", "centroid": 494.0, "flat": 0.042, "hf": 0.02, "dyn": 6.7, "aggressive": 0.65, "relaxed": 0.3, "happy": 0.08, "sad": 0.1, "party": 0.84, "dance": 0.92, "voice": 0.75, "dark": 0.67, "acoustic": 0.04, "electronic": 0.94, "engagement": 0.87, "approachability": 0.24, "genres": [["Electronic---Glitch", 0.4], ["Electronic---Dubstep", 0.2], ["Electronic---Electro", 0.1]], "themes": [["energetic", 0.2]], "valence": 4.3, "arousal": 6.5, "t": 1797332000, "secs": 17.6}
+{"videoId": "XlppZKMYNys", "error": "ValueError: no audio", "t": 1797332300, "secs": 2.0}

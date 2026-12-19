@@ -1,0 +1,11 @@
+{"t": 1797331700.0, "wake": "track", "text": "now: Our Demons (feat. Aja Volkman) — The Glitch Mob (5:16). Queue the next one."}
+{"t": 1797331702.0, "loaded": "Such Small Hands — La Dispute"}
+{"t": 1797331715.0, "dur": 10.0, "track": "Our Demons (feat. Aja Volkman) — The Glitch Mob", "playing": true, "keys": 12, "bksp": 1, "clicks": 1, "mouse_s": 3, "mouse_px": 900, "iki_ms": 150.0, "iki_cv": 0.8, "pauses": 0, "switches": 1, "win": {"so.stencil.tern": 10.0}, "titles": {"so.stencil.tern: WEBCAM": 10.0}, "face": 0.9, "smile": 0.04, "neck": 0.8, "bs": {"jawOpen": 0.01}, "hr": null, "hr_skip": {"moving": 2}, "typed": "chat", "weird_debug": 3}
+{"t": 1797331725.0, "dur": 10.0, "track": "Our Demons (feat. Aja Volkman) — The Glitch Mob", "playing": true, "keys": 0, "clicks": 0, "mouse_s": 0, "switches": 0, "win": {"so.stencil.tern": 10.0}, "titles": {}, "face": 1.0, "smile": 0.05}
+{"t": 1797332030.0, "dur": 10.0, "track": "Our Demons (feat. Aja Volkman) — The Glitch Mob", "playing": false, "keys": 0, "clicks": 0, "mouse_s": 0, "switches": 0, "win": {}, "titles": {}}
+{"t": 1797332313.0, "dur": 10.0, "track": "Such Small Hands — La Dispute", "playing": true, "keys": 0, "clicks": 0, "mouse_s": 0, "switches": 0, "win": {"ferdium": 10.0}, "titles": {}, "phone_on": 1.0, "phone_app": "org.telegram"}
+{"t": 1797332320.0, "cmd": "skip", "track": "Such Small Hands — La Dispute"}
+{"t": 1797332330.0, "mark": "coffee"}
+{"t": 1797332340.0, "handoff": "new agent", "why": "context full"}
+{"t": 1797332399.0, "wake": "stopped", "text": "playback stopped after Such Small Hands — La Dispute; nothing queued."}
+{"t": 1797332500.0, "dur": 10.0, "track": null, "playing": false, "keys": 3, "clicks": 0, "mouse_s": 1, "switches": 0, "win": {}, "titles": {}}

@@ -1,0 +1,2 @@
+{"t": 1797331720.0, "words": 16, "label": "chat", "scores": {"code": 0.11, "chat": 0.23}, "emb": [-0.15, 0.007, 0.02]}
+{"t": 1797331780.0, "words": 12, "label": "agent", "topic": ["upstream", "fork"], "topic_sim": 0.58, "concepts": {"positive": -0.292, "music": -0.358}, "stats": {"chars": 89, "word_len": 4.4, "questions": 2, "exclaims": 0, "lines": 3, "code_frac": 0.0, "digit_frac": 0.0, "caps_frac": 0.011, "swears": 0}, "scores": {"agent": 0.34}, "emb": [0.1, 0.2, -0.3]}

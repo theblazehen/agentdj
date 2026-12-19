@@ -1,0 +1,149 @@
+"""Import the prototype's history (`data/*.jsonl` of ~/Projects/dj) into the store.
+
+Reads tracks, features, events (buckets, wakes, commands, loads, marks), typed and gaze_calib.
+The source directory is only ever opened for reading. Bucket fields go through the same retention
+filter as live buckets, with the retention every known sensor plugin declares.
+"""
+
+from __future__ import annotations
+
+import bisect
+import json
+import time
+from collections import Counter, defaultdict
+from collections.abc import Callable, Iterator, Mapping
+from pathlib import Path
+from typing import Any
+
+from agentdj.plugins import Retention, load_plugin, plugin_names, track_key
+from agentdj.store import TYPED_KEYS, Store
+
+EVENT_KINDS = ("cmd", "loaded", "mark", "handoff")
+MATCH_SLACK_S = 15  # a bucket is stamped at its end; plays are matched with this much slack
+
+
+def known_retention() -> dict[str, Mapping[str, Retention]]:
+    """sensor name -> declared retention, for every installed sensor plugin (no heavy imports)."""
+    return {n: load_plugin("sensor", n).retention for n in plugin_names("sensor")}
+
+
+def _lines(path: Path) -> Iterator[dict]:
+    if not path.exists():
+        return
+    with path.open(encoding="utf-8", errors="surrogateescape") as f:
+        for line in f:
+            if line.strip():
+                try:
+                    yield json.loads(line)
+                except ValueError:
+                    continue
+
+
+def import_dir(
+    store: Store,
+    src: Path,
+    retention: Mapping[str, Mapping[str, Retention]] | None = None,
+    log: Callable[[str], None] = print,
+) -> dict[str, Any]:
+    src = src.resolve()
+    if not (src / "tracks.jsonl").exists():
+        raise ValueError(f"{src} has no tracks.jsonl; point at the prototype's data directory")
+    mark = f"import:{src}"
+    if store.meta(mark):
+        raise ValueError(f"{src} was already imported at {store.meta(mark)}")
+    retention = known_retention() if retention is None else retention
+    owner: dict[str, str] = {}
+    for sensor, fields in retention.items():
+        store.declare(sensor, fields)
+        owner.update(dict.fromkeys(fields, sensor))
+    counts: Counter[str] = Counter()
+    dropped: Counter[str] = Counter()
+
+    with store.tx():
+        # plays, oldest first, with their feedback
+        by_key: dict[str, list[tuple[float, float, int]]] = defaultdict(list)
+        for t in sorted(_lines(src / "tracks.jsonl"), key=lambda t: t["start"]):
+            key = track_key(t["title"], t["artist"])
+            pid = store.start_play(
+                video_id=t.get("videoId"),
+                key=key,
+                title=t["title"],
+                artist=t["artist"],
+                length=t.get("length"),
+                start=t["start"],
+                end=t.get("end"),
+                heard=t.get("heard") or 0,
+                last_pos=t.get("heard") or 0,
+                ended=t.get("ended"),
+                end_reliability="imported",
+                queued=int(bool(t.get("queued"))),
+                tag=t.get("tag") or "",
+                why=t.get("why") or "",
+            )
+            store.update_play(pid, summary=t)
+            by_key[key].append((t["start"], t.get("end") or t["start"], pid))
+            for fb in t.get("feedback") or []:
+                kind, text = ("say", fb[5:].strip()) if fb.startswith("said:") else (fb, None)
+                store.add_feedback(t.get("end") or t["start"], pid, kind, text)
+                counts["feedback"] += 1
+            counts["plays"] += 1
+
+        def play_for(key: str | None, t: float) -> int | None:
+            spans = by_key.get(key or "")
+            if not spans:
+                return None
+            i = bisect.bisect_right(spans, (t + MATCH_SLACK_S, float("inf"), 0)) - 1
+            if i >= 0 and spans[i][0] - MATCH_SLACK_S <= t <= spans[i][1] + MATCH_SLACK_S:
+                return spans[i][2]
+            return None
+
+        feats: dict[str, dict] = {}
+        for f in _lines(src / "features.jsonl"):
+            if f.get("videoId"):
+                feats[f["videoId"]] = f  # newest line wins
+        for vid, f in feats.items():
+            data = {k: v for k, v in f.items() if k not in ("videoId", "t", "secs", "error")}
+            store.put_features(
+                vid,
+                None if f.get("error") else data,
+                error=f.get("error"),
+                analyzer="essentia",
+                secs=f.get("secs"),
+                t=f.get("t"),
+            )
+            counts["features"] += 1
+
+        for e in _lines(src / "events.jsonl"):
+            t = e.get("t", 0)
+            if "dur" in e:
+                contrib: dict[str, dict] = defaultdict(dict)
+                for k, v in e.items():
+                    if k in ("t", "dur", "track", "playing"):
+                        continue
+                    if k in owner:
+                        contrib[owner[k]][k] = v
+                    else:
+                        dropped[k] += 1
+                store.add_bucket(t, e["dur"], play_for(e.get("track"), t), bool(e.get("playing")), contrib)
+                counts["buckets"] += 1
+            elif "wake" in e:  # history only: never delivered again
+                store.add_wake(t, e["wake"], e.get("text", ""), notify=False)
+                counts["wakes"] += 1
+            else:
+                kind = next((k for k in EVENT_KINDS if k in e), None)
+                if kind:
+                    store.add_event(t, kind, {k: v for k, v in e.items() if k != "t"})
+                    counts["events"] += 1
+
+        for row in _lines(src / "typed.jsonl"):
+            store.add_typed({k: v for k, v in row.items() if k in TYPED_KEYS})
+            counts["typed"] += 1
+
+        for row in _lines(src / "gaze_calib.jsonl"):
+            store.add_calib("gaze", row["t"], {k: v for k, v in row.items() if k != "t"})
+            counts["calib"] += 1
+
+        store.set_meta(mark, time.strftime("%Y-%m-%d %H:%M:%S"))
+    out = {"source": str(src), **counts, "dropped_fields": dict(dropped)}
+    log(f"import: {out}")
+    return out
