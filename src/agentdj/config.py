@@ -56,7 +56,7 @@ DEFAULTS: dict[str, Any] = {
     },
     "catalog": {
         "use": "ytmusic",
-        "ytmusic": {"auth": "", "cookies_from_browser": "", "language": "en"},
+        "ytmusic": {"auth": "", "cookies_from_browser": "", "language": "en", "ytdlp_command": ""},
     },
     "analyzer": {
         "use": "essentia",  # empty string: no analysis

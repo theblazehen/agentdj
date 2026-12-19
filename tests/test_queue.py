@@ -153,6 +153,9 @@ def test_artist_guard():
     assert artist_ok("U2 One", Track("x" * 11, "One", ("U2",)))
     bootleg = Track("x" * 11, "Bring Me To Life (Bootleg)", ("xlout", "R3BEL"))
     assert not artist_ok("Evanescence Bring Me To Life Bootleg", bootleg)
+    assert artist_ok("F.O.O.L MENTAL STATE", Track("x" * 11, "MENTAL STATE", ("F.O.O.L",)))
+    assert artist_ok("fool mental state", Track("x" * 11, "MENTAL STATE", ("F.O.O.L",)))
+    assert not artist_ok("F.O.O.L MENTAL STATE", Track("x" * 11, "Mental State", ("Someone Else",)))
 
 
 def test_video_id_detection():

@@ -53,6 +53,7 @@ args = []                # extra mpv arguments, e.g. an MPRIS script
 
 [catalog.ytmusic]
 cookies_from_browser = "firefox"   # yt-dlp reads cookies to get past YouTube's bot check
+ytdlp_command = "yt-dlp"           # optional: run this yt-dlp binary (e.g. a distro build with the JS challenge solver) instead of the library
 auth = ""                          # optional ytmusicapi browser.json
 
 [analyzer.essentia]

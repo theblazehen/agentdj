@@ -45,7 +45,8 @@ STOPWORDS = {
 
 
 def _words(s: str) -> set[str]:
-    return {w for w in re.findall(r"\w{2,}", s.lower()) if w not in STOPWORDS}
+    s = re.sub(r"(?<=\w)[.'’](?=\w)", "", s.lower())  # dotted or apostrophe'd names: F.O.O.L -> fool, Guns N' -> guns
+    return {w for w in re.findall(r"\w{2,}", s) if w not in STOPWORDS}
 
 
 def artist_ok(query: str, track: Track) -> bool:

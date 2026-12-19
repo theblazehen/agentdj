@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import subprocess
 from collections.abc import Mapping
 from typing import Any
 
@@ -34,6 +35,9 @@ class YTMusicCatalog:
         self.auth = c.get("auth") or None  # ytmusicapi browser.json, optional
         self.cookies_from_browser = c.get("cookies_from_browser") or None  # e.g. "firefox", for yt-dlp
         self.language = c.get("language", "en")
+        # a yt-dlp executable to run instead of the yt_dlp library, e.g. "yt-dlp": distro builds bundle
+        # the JavaScript challenge solver YouTube now requires, which a plain pip install lacks
+        self.ytdlp_command = c.get("ytdlp_command") or None
         self._yt: Any = None
 
     @property
@@ -70,13 +74,24 @@ class YTMusicCatalog:
 
     def resolve(self, video_id: str) -> str:
         """Direct audio URL (valid for a few hours)."""
+        page = f"https://music.youtube.com/watch?v={video_id}"
+        if self.ytdlp_command:
+            cookies = ["--cookies-from-browser", self.cookies_from_browser] if self.cookies_from_browser else []
+            run = subprocess.run(
+                [self.ytdlp_command, "-q", "--no-warnings", "--no-playlist", *cookies, "-f", "bestaudio", "-g", "--", page],
+                capture_output=True, text=True, timeout=60,
+            )  # fmt: skip
+            url = (run.stdout.strip().splitlines() or [""])[0]
+            if run.returncode != 0 or not url.startswith("http"):
+                raise RuntimeError(f"yt-dlp: no audio URL for {video_id}: {run.stderr.strip()[-300:]}")
+            return url
         import yt_dlp
 
         opts: dict[str, Any] = {"quiet": True, "no_warnings": True, "format": "bestaudio", "noplaylist": True}
         if self.cookies_from_browser:
             opts["cookiesfrombrowser"] = (self.cookies_from_browser,)
         with yt_dlp.YoutubeDL(opts) as ydl:
-            info = ydl.extract_info(f"https://music.youtube.com/watch?v={video_id}", download=False)
+            info = ydl.extract_info(page, download=False)
         url = (info or {}).get("url")
         if not url or not str(url).startswith("http"):
             raise RuntimeError(f"yt-dlp: no audio URL for {video_id}")
