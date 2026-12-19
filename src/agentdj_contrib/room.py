@@ -22,6 +22,7 @@ from typing import Any
 from agentdj.plugins import BaseSensor, Candidate, Poll, Retention
 
 MUSIC_TALK = r"\b(song|music|track|tune|banger|skip|playlist|dj|volume|turn (it|this|that) (up|down|off))\b"
+TAGS = re.compile(r"[(\[][^)\]]*[)\]]")
 KEEP_S = 7200
 
 
@@ -73,7 +74,8 @@ class RoomSensor(BaseSensor):
                 if x["ms"] in self.lines or x["t"] < now - KEEP_S:
                     continue
                 self.lines[x["ms"]] = x
-                if x["t"] > self.started and len(x["text"].split()) <= self.max_words and self.talk.search(x["text"]):
+                spoken = TAGS.sub("", x["text"])  # "(Music)", "[Applause]": the transcriber's sound labels, not speech
+                if x["t"] > self.started and len(spoken.split()) <= self.max_words and self.talk.search(spoken):
                     self.mentions.append(x)
             cutoff = (now - KEEP_S) * 1000
             self.lines = {k: v for k, v in self.lines.items() if k > cutoff}

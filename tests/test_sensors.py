@@ -112,6 +112,21 @@ def test_room_filters_long_lines_noise_and_old_lines():
     assert r.poll(2011.0).candidates == []  # seen lines don't count again
 
 
+def test_room_sound_tags_are_not_music_talk():
+    raw = "\n".join(
+        [
+            '{"start_ms": 2000000, "speaker": "A", "text": "(Music)"}',
+            '{"start_ms": 2001000, "speaker": "B", "text": "[Music] [Applause]"}',
+            '{"start_ms": 2002000, "speaker": "C", "text": "(music) great song though"}',
+        ]
+    )
+    r = RoomSensor({"host": "h"})
+    r.started = 1999.0
+    r.add(room_parse(raw), now=2010.0)
+    cands = r.poll(2010.0).candidates
+    assert len(cands) == 1 and "great song though" in cands[0].detail
+
+
 def test_phone_parse():
     out = (
         "  mWakefulness=Awake\n  mCurrentFocus=Window{abc u0 org.telegram.messenger/org.Main}\n"
