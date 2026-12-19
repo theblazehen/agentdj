@@ -59,7 +59,7 @@ class Poll:
 
 class SensorContext:                          # given to start()
     bus: Bus                                  # in-process pub/sub, memory only (keys, clicks, frames)
-    record(kind, row) -> None                 # derived rows ("typed", "calib"); store whitelists columns
+    record(kind, row) -> None                 # derived rows: "typed", "calib.<name>"; store whitelists keys
     calib(kind, limit) -> list[dict]          # calibration samples kept across restarts
     log(msg) -> None
 
@@ -150,11 +150,12 @@ The store enforces it: `declare()` registers field ownership (a field belongs to
 `add_bucket()` writes only declared `raw` and `aggregated` fields. Undeclared fields are dropped and
 logged once. `prune()` runs hourly. `Poll.live` values and everything on the bus are never stored.
 
-Typing: characters typed are kept in memory only (`TypingTap`), capped at 20 000 characters. Once
-a minute the typing sensor takes them, computes the embedding, decoded topic words, concept axes and
-shape statistics, and drops the text. The `typed` table has no column that can hold the text, and
-`record("typed", row)` keeps only whitelisted derived keys. The text is never logged, published to a
-wake, or written to a bucket.
+Typing: characters typed are kept in memory only (`TypingTap`), capped at 20 000 characters, and
+only once a typing sensor has opened the tap. Once a minute the typing sensor takes them, computes
+the embedding, decoded topic words, concept axes and shape statistics, and drops the text. The
+`typed` table has no column that can hold the text, and `Store.add_typed` refuses keys outside the
+derived set, non-numeric stats and multi-word topic entries. The text is never logged, published
+to a wake, or written to a bucket.
 
 ## Wake rules
 
@@ -165,7 +166,7 @@ play changes. Thresholds come from `[wakes]`.
 | kind | fires when | dedupe |
 |---|---|---|
 | `no_player` | the player cannot be reached | once until it is back |
-| `track` | a new play starts (not a resume after daemon start): "now: KEY (M:SS). Queue the next one. \|\| now's MUSIC \|\| prev: SUMMARY \|\| CONTEXT" | once per play |
+| `track` | a new play starts, unless the player was already playing it when the daemon started: "now: KEY (M:SS). Queue the next one. \|\| now's MUSIC \|\| prev: SUMMARY \|\| CONTEXT" | once per play |
 | `early` | `pos >= min(early_s, length/3)` and the play has a bucket; notify only for tags starting with `early_tags` while someone is at the desk | once per play |
 | `queue_empty` | playing, under `queue_empty_s` (40 s) left, no next pick | once per play |
 | `stopped` | player stopped with no next pick | once until playing again |
@@ -188,17 +189,25 @@ play changes. Thresholds come from `[wakes]`.
 - A pick that fails to load joins the failed set and raises `load_failed`.
 - The pick is consumed (cleared from `queue`) when its play starts.
 - `load_next` restarts an idle player (a skip past the last entry leaves mpv idle).
-- Queue by search applies the artist guard (a word of 3+ characters shared between the query and
-  the hit's artists); an 11-character videoId is looked up and queued without search or guard.
-  Hits played within 16 h are marked "already played at HH:MM".
+- Queue by search applies the artist guard (a word of 3+ characters, other than "the", "and",
+  "feat", shared between the query and the hit's artists); an 11-character videoId is looked up and
+  queued without search or guard. Hits played within 16 h are marked "already played at HH:MM".
+
+## Plays across daemon restarts
+
+A play that has not ended stays open in `plays`. When the daemon starts and the player is still on
+that track, the play continues (heard time and buckets carry on) and no `track` wake fires. When
+the player has moved on, the open play is closed with a heuristic end reason first.
 
 ## End reasons
 
 The player reports `natural`, `skip` or `error` per entry (mpv `end-file` reasons `eof`, `stop`,
 `error`) and declares each as `exact`. The daemon refines a skip with its own commands:
 `user_skip`, `dislike_skip`, `agent_skip`; a skip it did not issue is `skipped_via_player_controls`.
-When no report exists (daemon restart), it falls back to the prototype's heuristic (natural when
-within 15 s of the end) and records `end_reliability = "heuristic"`.
+When no report exists (the player restarted), it falls back to the prototype's heuristic (natural
+when within 15 s of the end) and records `end_reliability = "heuristic"`. Imported plays record
+`imported`. The learner scores `agent_skip`, `skipped_via_player_controls` and `error` only
+through explicit feedback.
 
 ## Delivery of wakes
 
@@ -227,3 +236,13 @@ the documented install command and pulls nothing.
   derived-only retention model does not allow.
 - `dj heard` (room transcript search): the room plugin feeds the track wake context line and
   `overheard` wakes; a separate transcript reader is not part of v0.1.
+
+## Changed from the prototype
+
+- Fallback plays are labelled "NOT an agent pick tag=fallback" (the prototype counted them as
+  agent picks).
+- The keyboard-bug cutoff the prototype hard-coded for keys/min in the reward is the
+  `[learner.bandit] kpm_valid_after` setting (default 0).
+- Optional sections of the summary line (face, room, gaze, typing kind) appear when any of their
+  sensors reported, not when the row has the key.
+- Imported wakes are history (`notify = 0`) and are never delivered again.
