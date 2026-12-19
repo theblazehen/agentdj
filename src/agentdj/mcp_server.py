@@ -178,7 +178,8 @@ class McpServer:
         # cancelled, and its on_sent runs before a cancellation can land
         self.reply_lock = threading.Lock()
         self.inflight: dict[Any, Call] = {}  # request id -> the call answering it
-        self.waits: list[threading.Thread] = []
+        self.waits: set[threading.Thread] = set()  # waits still running (each removes itself when done)
+        self.waits_lock = threading.Lock()
 
     # -- transport
 
@@ -207,8 +208,9 @@ class McpServer:
                 if _is_wait(msg):
                     # waits block for minutes: each gets its own thread, timed from receipt, so
                     # overlapping waits never queue for (or occupy) the workers other tools use
-                    t = threading.Thread(target=self._request, args=(msg, call), daemon=True)
-                    self.waits.append(t)
+                    t = threading.Thread(target=self._wait_request, args=(msg, call), daemon=True)
+                    with self.waits_lock:
+                        self.waits.add(t)
                     t.start()
                 else:
                     self.pool.submit(self._request, msg, call)
@@ -221,8 +223,17 @@ class McpServer:
                 threading.Thread(target=self._push, name="mcp-push", daemon=True).start()
         self.stopping.set()  # stdin closed: answer what was asked (waits end within a slice), then exit
         self.pool.shutdown(wait=True)
-        for t in self.waits:
+        with self.waits_lock:
+            waits = list(self.waits)
+        for t in waits:
             t.join()
+
+    def _wait_request(self, msg: dict, call: Call) -> None:
+        try:
+            self._request(msg, call)
+        finally:
+            with self.waits_lock:
+                self.waits.discard(threading.current_thread())
 
     def _request(self, msg: dict, call: Call) -> None:
         """Answer one request, unless the client cancelled it meanwhile (no reply is due then)."""

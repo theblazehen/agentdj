@@ -53,15 +53,18 @@ Every line on stdout is one JSON object.
    - `type`: `number`, `text` (up to 200 characters) or `map` (an object of names to numbers, such
      as time shares).
    - `retention`: `raw` (kept), `aggregated` (kept for `[retention] aggregated_days`, then only in
-     the per-track summaries), or `discarded` (never written). A field's retention can be tightened
+     the per-track summaries), or `discarded` (never written; `agentdj status` shows its latest
+     value as `<name>.<field>`). A field's retention can be tightened
      in a later hello, which also applies to the values already stored, never loosened: a looser
      one keeps the stricter retention.
    - Each play's summary aggregates every stored field under `sensors.<name>`: numbers as their
      mean, text as its most common value, maps as the mean of each key. The agent sees it in the
      track summaries as `| <name>: field value ...`.
-   - Fields are stored under the configured sensor name; a field name another sensor already uses
-     is refused, and so is a name the summary reads itself (such as `tempo`, `hr`, `smile`,
-     `keys`) declared with another type than the summary expects. A process whose first line is not a valid hello is stopped (and restarted with
+   - Fields are stored under the configured sensor name; a field name another running sensor uses
+     is refused (one whose sensor is not running, such as a field from imported history or from
+     this sensor under an earlier name, moves to this sensor), and so is a name the summary reads
+     itself (such as `tempo`, `hr`, `smile`, `keys`) declared with another type than the summary
+     expects. A process whose first line is not a valid hello is stopped (and restarted with
      backoff).
 
 2. Then readings, as often as the sensor likes:

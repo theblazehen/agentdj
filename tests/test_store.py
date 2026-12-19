@@ -269,10 +269,43 @@ def test_a_refused_declaration_changes_nothing(tmp_path):
     s.close()
 
 
-def test_buckets_of_the_open_play_are_pruned_only_after_it_ends(store):
+def test_buckets_of_a_play_are_pruned_only_once_its_summary_is_frozen(store):
     store.declare("a", {"x": "aggregated"})
-    b = store.add_bucket(1.0, 10, 7, True, {"a": {"x": 1}})
-    assert store.prune(now=10 * 86400, keep_play=7) == 0
+    pid = store.start_play(key="k", title="t", artist="a", start=1.0)  # open: e.g. the daemon stopped during it
+    b = store.add_bucket(1.0, 10, pid, True, {"a": {"x": 1}})
+    assert store.prune(now=10 * 86400) == 0
     assert store.bucket(b)["data"] == {"x": 1}
+    store.update_play(pid, end=20.0, ended="natural", summary={"title": "t"})
     assert store.prune(now=10 * 86400) == 1
     assert store.bucket(b)["data"] == {}
+
+
+def test_a_field_moves_to_a_new_sensor_only_while_its_owner_is_not_running(tmp_path):
+    s = Store(tmp_path / "o.db", log=lambda m: None)
+    s.declare("heartrate", {"hr": "aggregated"}, running=False)  # what the importer does
+    s.declare("watch", {"hr": "raw"})  # an exec sensor reporting hr
+    assert s.fields()["hr"] == ("watch", "aggregated")  # retention only tightens
+    bid = s.add_bucket(1.0, 10, None, True, {"watch": {"hr": 60}, "heartrate": {"hr": 61}})
+    assert s.bucket(bid)["data"] == {"hr": 60}
+    with pytest.raises(ValueError, match="already declared by watch"):
+        s.declare("heartrate", {"hr": "raw"})  # watch runs
+    s.close()
+    s = Store(tmp_path / "o.db", log=lambda m: None)  # next run: renamed in the config
+    s.declare("pulse", {"hr": "raw"})
+    assert s.fields()["hr"][0] == "pulse"
+    s.close()
+
+
+def test_calibration_samples_hold_numbers_only_and_are_capped(store, monkeypatch):
+    import agentdj.store as store_mod
+
+    with pytest.raises(ValueError):
+        store.add_calib("gaze", 1.0, {"f": [0.1, 0.2], "note": "typed text"})
+    with pytest.raises(ValueError):
+        store.add_calib("gaze", 1.0, {"f": ["a"]})
+    monkeypatch.setattr(store_mod, "CALIB_KEEP", 3)
+    for i in range(5):
+        store.add_calib("gaze", float(i), {"f": [0.1, 0.2], "x": i, "y": 2})
+    store.add_calib("other", 9.0, {"x": 1})
+    assert [r["x"] for r in store.calib("gaze", 10)] == [2, 3, 4]
+    assert store.calib("other", 10) == [{"t": 9.0, "x": 1}]

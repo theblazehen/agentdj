@@ -112,7 +112,7 @@ class Reresolve:
 
 @dataclass(frozen=True)
 class Adopt:
-    url: str  # the fallback ahead already is the agent's pick: relabel it
+    url: str  # the entry ahead already is the agent's pick, loaded under other metadata: relabel it
     pick: Pick
 
 
@@ -153,8 +153,8 @@ def plan_ahead(
             return Load(pick)
         if stale:
             return Reresolve(pick)
-        if nxt and nxt.get("tag") == "fallback" and pick.tag != "fallback":
-            return Adopt(ahead[0], pick)
+        if nxt and any(nxt.get(k) != val for k, val in pick.as_dict().items()):
+            return Adopt(ahead[0], pick)  # a fallback, or the pick queued again with another tag or reason
         return None
     if stale:
         return Reresolve(Pick.from_dict(nxt))

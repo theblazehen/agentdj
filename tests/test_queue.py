@@ -41,6 +41,12 @@ def test_fallback_that_already_is_the_pick_is_adopted_not_reloaded():
     assert plan_ahead(playing(["fake://fb"]), pick, {"fake://fb": FB}, set(), None, NOW) == Adopt("fake://fb", pick)
 
 
+def test_the_pick_queued_again_with_another_tag_is_adopted_not_reloaded():
+    loaded = {"fake://opus": {**PICK.as_dict(), "key": PICK.key, "loaded_at": NOW - 60}}
+    again = Pick(PICK.video_id, PICK.title, PICK.artist, PICK.length, "early-probe", "check the drop", 5)
+    assert plan_ahead(playing(["fake://opus"]), again, loaded, set(), None, NOW) == Adopt("fake://opus", again)
+
+
 def test_stale_stream_url_ahead_is_resolved_again():
     loaded = {"fake://opus": {**PICK.as_dict(), "key": PICK.key, "loaded_at": NOW - 5 * 3600}}
     action = plan_ahead(playing(["fake://opus"]), PICK, loaded, set(), None, NOW)

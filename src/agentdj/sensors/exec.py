@@ -166,6 +166,7 @@ class ExecSensor:
         self.thread: threading.Thread | None = None
         self.readings: dict[str, list[Any] | MapSum] = {}  # this bucket's, per field (MapSum for maps)
         self.candidates: list[Candidate] = []
+        self.latest: dict[str, Any] = {}  # discarded fields' latest values, memory only
         self.starts = 0
         self._warned: set[str] = set()
 
@@ -210,9 +211,12 @@ class ExecSensor:
         }
 
     def poll(self, now: float) -> Poll:
+        """Wake candidates, and the latest value of each discarded field as live `<name>.<field>`
+        (None before the first reading since the hello)."""
         with self.lock:
             cands, self.candidates = self.candidates, []
-        return Poll(candidates=cands)
+            live = {f"{self.name}.{f}": self.latest.get(f) for f, (_, r) in self.fields.items() if r == "discarded"}
+        return Poll(live=live, candidates=cands)
 
     # -- the process
 
@@ -331,6 +335,7 @@ class ExecSensor:
                 f: vs for f, vs in self.readings.items() if f in fields and old.get(f, ("",))[0] == fields[f][0]
             }
             self.fields = fields
+            self.latest = {}
 
     def _line(self, line: bytes) -> None:
         if not line.strip():
@@ -351,6 +356,8 @@ class ExecSensor:
                         self._warn(f"rejecting field {f!r}: not declared in the hello")
                     elif not valid(spec[0], v):
                         self._warn(f"rejecting a value of {f!r}: not a {spec[0]}")
+                    elif spec[1] == "discarded":  # never stored: only its latest value, live in status
+                        self.latest[f] = v
                     elif spec[0] == "map":
                         acc = self.readings.setdefault(f, MapSum())
                         if len(acc) < READINGS_MAX and not acc.add(v):  # type: ignore[union-attr]

@@ -3,7 +3,8 @@
 Reads tracks, features, events (buckets, wakes, commands, loads, marks), typed, gaze_calib and
 blocked_artists.json (artists never to auto-pick).
 The source directory is only ever opened for reading. Bucket fields go through the same retention
-filter and value checks as live buckets, with the retention every known sensor plugin declares;
+filter and value checks as live buckets, with the retention the sensor plugin that reports each
+field declares (only fields the imported buckets hold are claimed);
 track summaries keep only the keys a summary has now, and typing values only when they pass the
 derived-only schema. Room transcript lines in wakes become sensor text (expiring wakes.extra).
 """
@@ -90,10 +91,23 @@ def import_dir(
     if store.meta(mark):
         raise ValueError(f"{src} was already imported at {store.meta(mark)}")
     retention = known_retention() if retention is None else retention
+    # claim only the fields the imported buckets hold, as not running: a sensor that runs later (an
+    # exec sensor reporting `hr`, say) can still take a field no running sensor declares
+    seen: set[str] = set()
+    for e in _lines(src / "events.jsonl"):
+        if "dur" in e:
+            seen.update(e)
     owner: dict[str, str] = {}
     for sensor, fields in retention.items():
-        store.declare(sensor, fields)
-        owner.update(dict.fromkeys(fields, sensor))
+        for k, ret in fields.items():
+            if k not in seen or k in owner:
+                continue
+            try:
+                store.declare(sensor, {k: ret}, running=False)
+            except ValueError as e:  # a running sensor owns it: its imported values are dropped
+                log(f"import: {e}")
+                continue
+            owner[k] = sensor
     counts: Counter[str] = Counter()
     dropped: Counter[str] = Counter()
 
@@ -192,7 +206,11 @@ def import_dir(
                 dropped["typed_row"] += 1
 
         for row in _lines(src / "gaze_calib.jsonl"):
-            store.add_calib("gaze", row["t"], {k: v for k, v in row.items() if k != "t"})
+            try:
+                store.add_calib("gaze", row.get("t"), {k: v for k, v in row.items() if k != "t"})
+            except ValueError:  # anything but numbers
+                dropped["calib_row"] += 1
+                continue
             counts["calib"] += 1
 
         if (blocked := src / "blocked_artists.json").exists():

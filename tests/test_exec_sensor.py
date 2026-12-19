@@ -64,14 +64,16 @@ def test_stream_mode(env):
         print("warming up", file=sys.stderr, flush=True)
         time.sleep(30)
     """)
-    (cand,) = until(lambda: s.poll(0).candidates)
+    p = until(lambda: (p := s.poll(0)).candidates and p)
+    (cand,) = p.candidates
     assert (cand.kind, cand.detail) == ("too_hot", "22 degrees") and "22 degrees" not in cand.text
+    assert p.live == {"demo.mood": "calm"}  # discarded: live only, latest value
     assert s.retention == {"temp": "raw", "mood": "discarded", "apps": "aggregated"}
     assert store.retention("apps") == "aggregated"
     out = s.take()
-    assert out == {"temp": 21.0, "mood": "calm", "apps": {"term": 0.75, "web": 0.25}}
-    bid = store.add_bucket(1.0, 10, None, True, {"demo": out})
-    assert store.bucket(bid)["data"] == {"temp": 21.0, "apps": {"term": 0.75, "web": 0.25}}  # discarded: not written
+    assert out == {"temp": 21.0, "apps": {"term": 0.75, "web": 0.25}}  # discarded: never in a bucket
+    bid = store.add_bucket(1.0, 10, None, True, {"demo": {**out, "mood": "calm"}})
+    assert store.bucket(bid)["data"] == {"temp": 21.0, "apps": {"term": 0.75, "web": 0.25}}  # and not written
     until(lambda: logged(logs, "demo: stderr: warming up"))
     t0 = time.monotonic()
     s.stop()

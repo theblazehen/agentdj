@@ -40,6 +40,7 @@ def fmt_status(res: dict) -> str:
         sensed.append(f"camera_ok={res['camera_ok']} present={res.get('present')}")
     if res.get("last_input_s_ago") is not None:
         sensed.append(f"last_input {res['last_input_s_ago']}s ago")
+    sensed += [f"{k}={json.dumps(v, ensure_ascii=False)}" for k, v in (res.get("live") or {}).items()]
     if sensed:
         out.append(" ".join(sensed))
     out.append(f"last bucket: {json.dumps(res.get('last_bucket'))}")

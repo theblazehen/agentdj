@@ -52,6 +52,12 @@ def test_import(src, store):
         "calib": 2,
     }
     assert out["dropped_fields"] == {"weird_debug": 1, "typed (value)": 1, "typed_mood (value)": 1}
+    # only fields the imported buckets hold are claimed, and not as running: a sensor may take them
+    held = {"bksp", "bs", "clicks", "face", "hr", "hr_skip", "iki_cv", "iki_ms", "keys", "mouse_px", "mouse_s"}
+    held |= {"neck", "pauses", "phone_app", "phone_on", "smile", "switches", "titles", "typed", "typed_mood", "win"}
+    assert set(store.fields()) <= held and "hr" in store.fields()
+    store.declare("watch", {"hr": "raw"})
+    assert store.fields()["hr"][0] == "watch"
 
     per_play = {r["play_id"]: r["n"] for r in store.q("SELECT play_id, COUNT(*) AS n FROM buckets GROUP BY play_id")}
     assert per_play == {None: 2, 1: 3, 2: 1}

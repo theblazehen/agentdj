@@ -738,3 +738,74 @@ def test_a_start_that_fails_halfway_stops_the_sensors_it_started(make_daemon, tm
         d.start(serve=False)
     d.store.close()
     assert "a" in stopped and d.loop_thread is None
+
+
+def test_a_pick_that_starts_and_ends_between_two_ticks_is_recorded_and_consumed(make_daemon):
+    player, catalog = FakePlayer(), FakeCatalog(TRACKS)
+    d, tick = manual(make_daemon, player=player, catalog=catalog)
+    d.api_queue("aaaaaaaaaa1")
+    tick()
+    tick()
+    d.api_queue("ccccccccc_3", tag="x")
+    tick()
+    assert player.state().ahead == ("fake://ccccccccc_3",)
+    player.finish()  # Voodoo People ends and Teardrop starts...
+    player.skip()  # ...and is skipped before the next tick
+    tick()
+    tick()
+    plays = d.store.plays()
+    assert [(p["title"], p["ended"], p["tag"]) for p in plays] == [
+        ("Voodoo People", "natural", ""),
+        ("Teardrop", "skipped_via_player_controls", "x"),
+    ]
+    assert d.store.pick() is None and catalog.resolved.count("ccccccccc_3") == 1 and d.cur is None
+
+
+def test_a_superseded_load_that_fails_does_not_fail_the_pick_queued_since(make_daemon):
+    catalog = GatedCatalog(TRACKS)  # resolving Opus waits for the gate
+    catalog.bad.add("ddddddddd-4")
+    d, tick = manual(make_daemon, catalog=catalog)
+    d.api_queue("ddddddddd-4", tag="a")
+    d.tick(time.time())  # resolving the pick tagged a
+    assert d.resolving.is_set()
+    d.api_queue("ddddddddd-4", tag="b")  # queued again while it resolves
+    catalog.gate.set()  # the first resolution fails
+    until(lambda: not d.resolving.is_set())
+    assert "ddddddddd-4" not in d.failed and not d.pending_failures
+    catalog.bad.clear()
+    tick()
+    tick()
+    assert (d.cur["key"], d.cur["tag"]) == ("Opus — Eric Prydz", "b")
+
+
+def test_the_loaded_pick_queued_again_with_another_tag_plays_under_it(make_daemon):
+    player, catalog = FakePlayer(), FakeCatalog(TRACKS)
+    d, tick = manual(make_daemon, player=player, catalog=catalog)
+    d.api_queue("aaaaaaaaaa1")
+    tick()
+    tick()
+    d.api_queue("ccccccccc_3", tag="x")
+    tick()
+    d.api_queue("ccccccccc_3", tag="probe", why="check the drop")
+    tick()
+    player.finish()
+    tick()
+    assert (d.cur["key"], d.cur["tag"], d.cur["why"]) == ("Teardrop — Massive Attack", "probe", "check the drop")
+    assert catalog.resolved.count("ccccccccc_3") == 1  # relabelled, not loaded again
+
+
+def test_lanes_without_a_camera_use_the_away_context_past_plays_are_filed_under(make_daemon):
+    d = make_daemon(serve=False)  # no face sensor
+    now = time.time()
+    feats = {"aggressive": 0.8, "relaxed": 0.1, "voice": 0.2, "electronic": 0.9}
+    d.store.put_features("aaaaaaaaaa1", {**feats, "genres": [["Electronic---Big Beat", 0.6]]})
+    for i in range(5):
+        start = now - 3600 + i * 300
+        pid = d.store.start_play(
+            video_id="aaaaaaaaaa1", key="k", title="Voodoo People", artist="The Prodigy", start=start
+        )
+        summary = {"videoId": "aaaaaaaaaa1", "title": "Voodoo People", "artist": "The Prodigy", "start": start}
+        d.store.update_play(pid, summary={**summary, "ended": "natural", "feedback": ["like"], "heard_frac": 1.0})
+    res = d.api_lanes()
+    by = {x["lane"]: x for x in res["lanes"]}
+    assert res["context"]["at_desk"] is False and by["driving"]["n"] == 5

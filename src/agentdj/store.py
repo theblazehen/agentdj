@@ -48,6 +48,7 @@ CREATE TABLE IF NOT EXISTS typed(
     concepts TEXT, stats TEXT, scores TEXT, emb BLOB);
 CREATE INDEX IF NOT EXISTS typed_t ON typed(t);
 CREATE TABLE IF NOT EXISTS calib(id INTEGER PRIMARY KEY, t REAL NOT NULL, kind TEXT NOT NULL, data TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS calib_kind ON calib(kind, id);
 CREATE TABLE IF NOT EXISTS loaded(url TEXT PRIMARY KEY, data TEXT NOT NULL, loaded_at REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS queue(slot TEXT PRIMARY KEY, data TEXT NOT NULL, t REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS blocked(key TEXT PRIMARY KEY, name TEXT NOT NULL, t REAL NOT NULL);
@@ -64,6 +65,8 @@ TYPING_FOLD_COUNTS = ("minutes", "words", "questions", "exclaims", "swears", "li
 TOKEN = re.compile(r"\S{1,40}")
 STRICTNESS: dict[str, int] = {"raw": 0, "aggregated": 1, "discarded": 2}
 PRUNE_BATCH = 100  # field paths per json_remove call (SQLite caps a function's arguments)
+CALIB_KEEP = 2000  # calibration samples kept per kind (gaze reads its newest 600)
+CALIB_LIST_MAX = 256  # numbers in one list value of a calibration sample
 
 
 def _typing_label(v: Any) -> bool:
@@ -185,6 +188,7 @@ class Store:
         # keep the cleanup they were written under
         self._fields = {r["name"]: (r["sensor"], r["retention"]) for r in self.q("SELECT * FROM fields")}
         self._allowed: dict[str, str] = {}  # field -> sensor, declared in this run: what may be written
+        self._running: set[str] = set()  # sensors that declared their fields in this run as running
 
     def close(self) -> None:
         with self.lock:
@@ -220,14 +224,17 @@ class Store:
 
     # -- retention
 
-    def declare(self, sensor: str, retention: Mapping[str, Retention]) -> None:
+    def declare(self, sensor: str, retention: Mapping[str, Retention], running: bool = True) -> None:
         """Register the fields a sensor contributes in this run and how long each is kept. Only
         fields declared in this run are written. A field's name is an identifier (FIELD_NAME), so
-        it addresses one key of a bucket's JSON. A field belongs to one sensor; declaring it from
-        another sensor is an error. A field's retention only ever tightens (raw, aggregated,
-        discarded): a looser declaration keeps the stricter one it had, and a tighter one applies to
-        the values already stored too (the next prune removes them from old buckets). The whole
-        declaration is checked before any of it applies: one that is refused changes nothing."""
+        it addresses one key of a bucket's JSON. A field belongs to one sensor: declaring it from
+        another sensor is an error while its owner runs (declared in this run with `running`; the
+        importer declares with running=False), and moves the field to the new sensor otherwise. A
+        field's retention only ever tightens (raw, aggregated, discarded): a looser declaration
+        keeps the stricter one it had, and a tighter one applies to the values already stored too
+        (the next prune removes them from old buckets). The whole declaration is checked before
+        any of it applies: one that is refused changes nothing."""
+        moved: list[str] = []
         with self.lock:
             plan: list[tuple[str, str, bool]] = []  # (field, retention, tightened from raw)
             kept: list[str] = []
@@ -238,7 +245,9 @@ class Store:
                     raise ValueError(f"{sensor}.{name}: unknown retention {ret!r}")
                 owner = self._fields.get(name)
                 if owner and owner[0] != sensor:
-                    raise ValueError(f"field {name!r} of {sensor} is already declared by {owner[0]}")
+                    if owner[0] in self._running:
+                        raise ValueError(f"field {name!r} of {sensor} is already declared by {owner[0]}")
+                    moved.append(f"store: field {name!r} moves from {owner[0]} (not running) to {sensor}")
                 if owner and STRICTNESS[owner[1]] > STRICTNESS[ret]:
                     kept.append(f"store: {sensor}.{name} declared {ret}; keeping {owner[1]} as declared before")
                     ret = owner[1]  # type: ignore[assignment]
@@ -252,9 +261,13 @@ class Store:
                         )
                     self.db.execute("INSERT OR REPLACE INTO fields VALUES (?, ?, ?)", (name, sensor, ret))
             for name, ret, _ in plan:
+                if (old := self._allowed.get(name)) and old != sensor:  # moved: the old owner may not write it
+                    del self._allowed[name]
                 self._fields[name] = (sensor, ret)
                 self._allowed[name] = sensor
-        for msg in kept:
+            if running:
+                self._running.add(sensor)
+        for msg in moved + kept:
             self.log(msg)
 
     def fields(self) -> dict[str, tuple[str, Retention]]:
@@ -300,12 +313,13 @@ class Store:
             (t, dur, play_id, int(playing), json.dumps(data)),
         )
 
-    def prune(self, now: float, keep_play: int | None = None) -> int:
+    def prune(self, now: float) -> int:
         """Remove aggregated fields (and fields that were aggregated before being discarded) from
         buckets older than the retention window, and sensor text from wakes older than
-        sensor_text_h. Returns the number of buckets pruned. The buckets of `keep_play` (the play
-        still open, whose summary is not frozen yet) wait until a prune after it has ended. One
-        transaction: a bucket is marked pruned only once every such field is gone from it."""
+        sensor_text_h. Returns the number of buckets pruned. The buckets of a play without a frozen
+        summary (still open, or left open when the daemon stopped) wait until a prune after its
+        summary is written. One transaction: a bucket is marked pruned only once every such field
+        is gone from it."""
         with self.tx():
             self.db.execute(
                 "UPDATE wakes SET extra = NULL WHERE extra IS NOT NULL AND t < ?", (now - self.sensor_text_s,)
@@ -313,8 +327,11 @@ class Store:
             agg = [f'$."{n}"' for n, (_, ret) in self._fields.items() if ret != "raw"]
             if not agg:
                 return 0
-            where = "pruned = 0 AND t < ? AND (play_id IS NULL OR play_id != ?)"
-            params = (now - self.aggregated_s, -1 if keep_play is None else keep_play)
+            where = (
+                "pruned = 0 AND t < ? AND (play_id IS NULL OR play_id NOT IN "
+                "(SELECT id FROM plays WHERE summary IS NULL))"
+            )
+            params = (now - self.aggregated_s,)
             for i in range(0, len(agg), PRUNE_BATCH):
                 batch = agg[i : i + PRUNE_BATCH]
                 self.db.execute(
@@ -505,7 +522,23 @@ class Store:
     # -- calibration samples
 
     def add_calib(self, kind: str, t: float, data: Mapping[str, Any]) -> int:
-        return self.x("INSERT INTO calib(t, kind, data) VALUES (?, ?, ?)", (t, kind, json.dumps(data)))
+        """One calibration sample: field names to numbers or lists of numbers only (no text can be
+        kept this way). The newest CALIB_KEEP samples of each kind are kept."""
+        if not FIELD_NAME.fullmatch(kind) or not _number(t):
+            raise ValueError("calib: kind must be a name and t a number")
+        for k, v in data.items():
+            if not FIELD_NAME.fullmatch(k) or not (
+                _number(v) or (isinstance(v, list) and len(v) <= CALIB_LIST_MAX and all(map(_number, v)))
+            ):
+                raise ValueError(f"calib.{kind}: {k!r} must be a number or a list of numbers")
+        with self.lock:
+            rid = self.x("INSERT INTO calib(t, kind, data) VALUES (?, ?, ?)", (t, kind, json.dumps(dict(data))))
+            self.db.execute(
+                "DELETE FROM calib WHERE kind = ? AND id <= "
+                "(SELECT id FROM calib WHERE kind = ? ORDER BY id DESC LIMIT 1 OFFSET ?)",
+                (kind, kind, CALIB_KEEP),
+            )
+            return rid
 
     def calib(self, kind: str, limit: int) -> list[dict]:
         rows = self.q("SELECT t, data FROM calib WHERE kind = ? ORDER BY id DESC LIMIT ?", (kind, limit))

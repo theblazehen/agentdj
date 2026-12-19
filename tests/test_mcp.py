@@ -294,4 +294,4 @@ def test_closing_stdin_ends_an_outstanding_wait_within_a_slice(session):
     s.close()
     reply = s.next(lambda m: m.get("id") == rid, timeout=mcp_server.WAIT_SLICE_S + 3)
     assert "shutting down" in reply["result"]["content"][0]["text"]
-    until(lambda: not s.server.waits[0].is_alive())
+    until(lambda: not s.server.waits)  # a finished wait leaves the set

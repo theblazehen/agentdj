@@ -61,7 +61,7 @@ class Poll:
 
 class SensorContext:                          # given to start()
     bus: Bus                                  # in-process pub/sub, memory only (keys, clicks, frames)
-    record(kind, row) -> None                 # derived rows: "typed", "calib.<name>"; store whitelists keys
+    record(kind, row) -> None                 # derived rows: "typed"; "calib.<name>" (numbers only, newest 2000 kept)
     calib(kind, limit) -> list[dict]          # calibration samples kept across restarts
     log(msg) -> None
     declare(sensor, retention) -> None        # fields learned after start (exec sensors' hello)
@@ -162,10 +162,11 @@ functions (`AVG(json_extract(...))`, `json_each` for time shares and emotion mea
 (`summary.FIELD_TYPES`); a value of another type counts as missing. Every other stored field (exec
 sensors' fields, face blendshapes, ...) is aggregated generically under `sensors.<sensor>.<field>`:
 numbers their mean, text its most common value, maps the mean per key, lists the share of buckets
-each item is in; the summary line shows them as `| sensor: field value ...`. When a play ends its
-summary is frozen into `plays.summary`, because aggregated bucket fields are later pruned (see
-retention); a summary that cannot be computed falls back to the play's basics, and the play ends
-either way. Fallback picks, "already played at" marks and learner inputs read `plays`.
+each item is in; the summary line shows them as `| sensor: field value ...`. When a play ends, its
+end and its summary are written to the play row in one statement (`plays.summary`), because
+aggregated bucket fields are later pruned (see retention); a summary that cannot be computed falls
+back to the play's basics, and the play ends either way. Fallback picks, "already played at"
+marks and learner inputs read `plays`.
 
 ## Retention model
 
@@ -174,20 +175,26 @@ Each sensor declares a retention for every field it returns from `take()`:
 - `raw`: stored in the bucket row and kept.
 - `aggregated`: stored in the bucket row for `[retention] aggregated_days` (default 2), then
   removed from the row (`json_remove`); only the per-play aggregate in `plays.summary` survives.
-  The buckets of the play still open are removed from only once it has ended and its summary is
-  frozen, so a long pause or a short window cannot take readings out of its aggregate.
-- `discarded`: never written; may be used live (wakes, `status`) and is then dropped.
+  The buckets of a play without a frozen summary (still open, or left open when the daemon
+  stopped) are left alone until its summary is written, so a long pause, a short window or a long
+  downtime cannot take readings out of its aggregate.
+- `discarded`: never written; may be used live and is then dropped. An exec sensor's discarded
+  fields show in `status` as `<sensor>.<field>` with their latest value.
 
 The store enforces it: `declare()` registers field ownership (a field belongs to one sensor), and
 `add_bucket()` writes only the `raw` and `aggregated` fields a sensor declared in this run; fields
-it declared in an earlier run, and undeclared fields, are dropped and logged once. A declaration is
-checked whole before any of it applies, so one that is refused (say, a field another sensor owns)
-changes nothing. A field's stored
+it declared in an earlier run, and undeclared fields, are dropped and logged once. A field another
+sensor owns is refused while that sensor runs (has declared in this run) and moves to the new
+sensor otherwise (a renamed exec sensor, say); the importer claims only the fields its buckets hold,
+and not as running. A declaration is checked whole before any of it applies, so one that is
+refused changes nothing. A field's stored
 retention only tightens (raw, aggregated, discarded): a looser declaration keeps the stricter one,
 so values already written keep the cleanup they were written under, and a tighter one applies to
 values already written too (buckets pruned before are pruned again). `prune()` runs hourly and
-removes every non-raw field from buckets older than the window (except the open play's, see
-above). `Poll.live` values and everything on the bus are never stored.
+removes every non-raw field from buckets older than the window (except those of plays without a
+frozen summary, see above). `Poll.live` values and everything on the bus are never stored.
+Calibration rows (`calib.<name>`) hold only numbers and lists of numbers; the newest 2000 of each
+kind are kept.
 
 Sensor text: what a sensor adds to a wake (`Poll.context`, `Candidate.detail`, such as the room
 recorder's latest line) is stored in `wakes.extra`, delivered after the wake text, left out of the
@@ -234,7 +241,9 @@ play changes. Thresholds come from `[wakes]`.
   planning, adopting a fallback, consuming the pick, the failed set and `now` all compare videoIds.
 - Exactly one track ahead of the current one. `plan_ahead()` decides, each tick: the agent's pick
   first, loaded unless it is already the one entry ahead, is the current track, or failed (loading
-  replaces whatever is ahead); a fallback ahead that already is the pick is adopted (relabel, no
+  replaces whatever is ahead); an entry ahead that already is the pick's video but was loaded
+  under other metadata (a fallback, or the pick queued again with another tag or reason) is adopted
+  (relabelled with the pick, no
   reload); an entry ahead whose URL is older than `stale_url_h` (4 h) is resolved again, once: if
   that fails, its videoId joins the failed set and the entry counts as nothing ahead; with nothing
   ahead, a fallback is loaded. A tick plans only when no load finished since it read the player
@@ -247,8 +256,9 @@ play changes. Thresholds come from `[wakes]`.
 - A pick that fails to load (resolving fails, or the player ends this load of it in an error before
   it plays, even when the same URL played before) joins the failed set and raises `load_failed`.
 - A load is planned against the agent's pick at that moment; if the agent queues something else
-  while the URL resolves, the result is dropped and the next tick plans again. The entry's
-  metadata is stored before the player can start it.
+  (or the same song again) while the URL resolves, the result is dropped, a failure too (it does
+  not join the failed set), and the next tick plans again. The entry's metadata is stored before
+  the player can start it.
 - The pick is consumed (cleared from `queue`) when its play starts, only if it is still the same
   pick.
 - `now` (the agent's skip) waits up to 40 s for the agent's pick to be the entry ahead, and refuses
@@ -273,7 +283,10 @@ idle. Its end reason and summary are recorded then, so idle buckets and feedback
 it; the next track wake shows it as "prev". A play that has not ended stays open in `plays` only
 when the daemon stopped during it. When the daemon starts and the player is still on that track,
 the play continues (heard time and buckets carry on) and no `track` wake fires. When the player has
-moved on, the open play is closed with a heuristic end reason first.
+moved on, the open play is closed with a heuristic end reason first. An entry the daemon loaded
+that started and ended between two reads of the player (a skip within a second) still becomes a
+play, ended at once with the reason the player reported; it consumes the pick it was, and fires no
+`track` wake.
 
 ## End reasons
 
