@@ -1,0 +1,15 @@
+[tasks.lint]
+description = "ruff lint and format check"
+run = ["uv run ruff check .", "uv run ruff format --check ."]
+
+[tasks.test]
+description = "pytest"
+run = "uv run pytest -q"
+
+[tasks.daemon]
+description = "Run the agentdj daemon"
+run = "uv run agentdj daemon"
+
+[tasks.mcp]
+description = "Run the MCP server on stdio (add -- --claude-channel for Claude Code channels)"
+run = "uv run agentdj mcp"
