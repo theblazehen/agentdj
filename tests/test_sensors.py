@@ -45,7 +45,7 @@ def test_input_devices_skip_injectors_and_buttons():
 
 def test_input_counts_and_timing():
     s = InputSensor({})
-    s.ctx = SensorContext(Bus(), TypingTap(), lambda *a: None, lambda *a: [], lambda m: None)
+    s.ctx = SensorContext(Bus(), TypingTap(), lambda *a: None, lambda *a: [], lambda m: None, lambda *a: None)
     clicks = []
     s.ctx.bus.subscribe("click", clicks.append)
     t, data = 100.0, b""

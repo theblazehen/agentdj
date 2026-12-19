@@ -1,0 +1,327 @@
+"""Exec sensors: any executable is a sensor when it speaks JSON lines on stdout, like Telegraf's
+exec/execd inputs. A `[sensors.<name>]` table with a `command` makes `<name>` one (see
+docs/exec-sensors.md for the protocol and how to write one).
+
+- `mode = "stream"`: one long-running process, read continuously; restarted with backoff when it
+  exits, killed on stop.
+- `mode = "poll"`: run every `interval_s`; it prints its lines and exits (killed after `timeout_s`).
+
+The first line is a hello declaring every field with a type and a retention; the store enforces
+the retention exactly as for in-process sensors, and fields the hello did not declare, or values of
+the wrong type, are rejected. Readings are averaged into the 10 s bucket. Wakes become sensor
+candidates whose text is sensor text (kept only for [retention] sensor_text_h). Everything runs on
+the sensor's own threads: `poll()` and `take()` only read memory, so a hung or crashing process
+never stalls the daemon tick.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import json
+import math
+import os
+import re
+import shlex
+import shutil
+import signal
+import statistics
+import subprocess
+import threading
+import time
+from collections.abc import Mapping
+from typing import IO, Any
+
+from agentdj.plugins import Candidate, Poll, Retention, SensorContext
+
+TYPES = ("number", "text", "map")
+RETENTIONS = ("raw", "aggregated", "discarded")
+KIND = re.compile(r"[a-z][a-z0-9_]{0,31}")
+CORE_KINDS = {
+    "track",
+    "early",
+    "queue_empty",
+    "stopped",
+    "paused",
+    "away",
+    "back",
+    "feedback",
+    "load_failed",
+    "no_player",
+}
+MAX_LINE = 65536  # longer stdout lines are dropped
+TEXT_MAX = 200  # characters in a text field
+WAKE_TEXT_MAX = 500
+READINGS_MAX = 1000  # readings kept per field per bucket
+HEALTHY_S = 60.0  # a stream process that ran this long restarts with the initial backoff again
+
+
+class HelloError(ValueError):
+    pass
+
+
+def parse_hello(line: bytes | str) -> tuple[str, dict[str, tuple[str, Retention]]]:
+    """The hello line -> (name, {field: (type, retention)}); HelloError when it is not one."""
+    try:
+        msg = json.loads(line)
+    except ValueError as e:
+        raise HelloError(f"first line is not JSON ({e})") from None
+    h = msg.get("hello") if isinstance(msg, dict) else None
+    if not isinstance(h, dict) or not isinstance(h.get("name"), str) or not isinstance(h.get("fields"), dict):
+        raise HelloError('first line must be {"hello": {"name": ..., "fields": {...}}}')
+    fields: dict[str, tuple[str, Retention]] = {}
+    for f, spec in h["fields"].items():
+        if not isinstance(spec, dict) or spec.get("type") not in TYPES or spec.get("retention") not in RETENTIONS:
+            raise HelloError(f"field {f!r} needs a type (number|text|map) and a retention (raw|aggregated|discarded)")
+        fields[f] = (spec["type"], spec["retention"])
+    return h["name"], fields
+
+
+def _number(v: Any) -> bool:
+    return isinstance(v, int | float) and not isinstance(v, bool) and math.isfinite(v)
+
+
+def valid(kind: str, v: Any) -> bool:
+    if kind == "number":
+        return _number(v)
+    if kind == "text":
+        return isinstance(v, str) and len(v) <= TEXT_MAX
+    return isinstance(v, dict) and all(isinstance(k, str) and _number(x) for k, x in v.items())
+
+
+def fold(kind: str, values: list[Any]) -> Any:
+    """A bucket's readings of one field: numbers and maps averaged, the last text."""
+    if kind == "number":
+        return round(statistics.fmean(values), 4)
+    if kind == "text":
+        return values[-1]
+    keys = {k for v in values for k in v}
+    return {k: round(sum(v.get(k, 0) for v in values) / len(values), 4) for k in sorted(keys)}
+
+
+class ExecSensor:
+    def __init__(self, name: str, config: Mapping[str, Any]) -> None:
+        c = dict(config)
+        cmd = c.get("command")
+        argv = shlex.split(cmd) if isinstance(cmd, str) else [str(x) for x in cmd or []]
+        if not argv:
+            raise ValueError(f"exec sensor {name}: empty command")
+        self.name = name
+        self.mode = c.get("mode", "stream")
+        if self.mode not in ("stream", "poll"):
+            raise ValueError(f"exec sensor {name}: mode must be stream or poll, not {self.mode!r}")
+        self.interval_s = float(c.get("interval_s", 30))
+        self.timeout_s = float(c.get("timeout_s", self.interval_s))
+        self.hello_timeout_s = float(c.get("hello_timeout_s", 10))
+        self.backoff_s = float(c.get("backoff_s", 1))
+        self.backoff_max_s = float(c.get("backoff_max_s", 300))
+        nice = int(c.get("nice", 10))
+        self.argv = ["nice", "-n", str(nice), *argv] if nice and shutil.which("nice") else argv
+        self.env = {**os.environ, **{str(k): str(v) for k, v in (c.get("env") or {}).items()}}
+        self.cwd = os.path.expanduser(c["cwd"]) if c.get("cwd") else None
+        self.fields: dict[str, tuple[str, Retention]] = {}
+        self.lock = threading.Lock()
+        self.stopping = threading.Event()
+        self.ctx: SensorContext | None = None
+        self.proc: subprocess.Popen | None = None
+        self.thread: threading.Thread | None = None
+        self.readings: dict[str, list[Any]] = {}
+        self.candidates: list[Candidate] = []
+        self.starts = 0
+        self._warned: set[str] = set()
+
+    @property
+    def retention(self) -> dict[str, Retention]:
+        """As declared by the latest hello (nothing before the first one)."""
+        return {f: r for f, (_, r) in self.fields.items()}
+
+    def log(self, msg: str) -> None:
+        if self.ctx:
+            self.ctx.log(f"{self.name}: {msg}")
+
+    def _warn(self, msg: str) -> None:
+        if msg not in self._warned:
+            self._warned.add(msg)
+            self.log(msg)
+
+    # -- Sensor protocol
+
+    def start(self, ctx: SensorContext) -> None:
+        self.ctx = ctx
+        self.thread = threading.Thread(target=self._supervise, name=f"exec-{self.name}", daemon=True)
+        self.thread.start()
+
+    def stop(self) -> None:
+        self.stopping.set()
+        with self.lock:
+            proc = self.proc
+        if proc:
+            self._kill(proc)
+        if self.thread:
+            self.thread.join(5)
+
+    def take(self) -> dict[str, Any]:
+        with self.lock:
+            readings, self.readings = self.readings, {}
+            fields = dict(self.fields)
+        return {f: fold(fields[f][0], vs) for f, vs in readings.items() if f in fields and vs}
+
+    def poll(self, now: float) -> Poll:
+        with self.lock:
+            cands, self.candidates = self.candidates, []
+        return Poll(candidates=cands)
+
+    # -- the process
+
+    def _supervise(self) -> None:
+        delay = self.backoff_s
+        while not self.stopping.is_set():
+            t0 = time.monotonic()
+            ok = self._run_once()
+            if self.stopping.is_set():
+                return
+            ran = time.monotonic() - t0
+            if self.mode == "poll":
+                wait = max(self.interval_s - ran, 0.0) if ok else max(self.interval_s - ran, delay)
+                delay = self.backoff_s if ok else min(delay * 2, self.backoff_max_s)
+            else:  # a stream process is meant to run for good: any exit is a crash
+                if ran >= HEALTHY_S:
+                    delay = self.backoff_s
+                wait, delay = delay, min(delay * 2, self.backoff_max_s)
+                self.log(f"exited; restarting in {wait:g}s")
+            self.stopping.wait(wait)
+
+    def _run_once(self) -> bool:
+        """Start the process, read its hello and lines until it exits. True when it said hello and
+        (in poll mode) exited with 0."""
+        try:
+            proc = subprocess.Popen(
+                self.argv,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                env=self.env,
+                cwd=self.cwd,
+                start_new_session=True,  # its own process group: stop() kills its children too
+            )
+        except OSError as e:
+            self.log(f"cannot start {self.argv[-1] if self.argv[0] == 'nice' else self.argv[0]}: {e}")
+            return False
+        self.starts += 1
+        with self.lock:
+            self.proc = proc
+        assert proc.stdout is not None and proc.stderr is not None
+        threading.Thread(target=self._stderr, args=(proc.stderr,), daemon=True).start()
+        hello = threading.Event()
+        timers = [threading.Timer(self.hello_timeout_s, lambda: hello.is_set() or self._kill(proc, "sent no hello"))]
+        if self.mode == "poll":
+            timers.append(
+                threading.Timer(self.timeout_s, self._kill, (proc, f"still running after {self.timeout_s:g}s"))
+            )
+        for t in timers:
+            t.daemon = True
+            t.start()
+        ok = False
+        try:
+            first = self._readline(proc.stdout)
+            if first is None:
+                raise HelloError("printed no hello line")
+            self._hello(first)
+            hello.set()
+            while (line := self._readline(proc.stdout)) is not None and not self.stopping.is_set():
+                self._line(line)
+            ok = True
+        except HelloError as e:
+            self.log(f"hello rejected: {e}")
+        finally:
+            for t in timers:
+                t.cancel()
+            if self.mode == "stream" or not ok:
+                self._kill(proc)
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                proc.wait(5)
+            self._kill(proc)  # a poll process that closed stdout but did not exit
+            proc.stdout.close()
+            with self.lock:
+                self.proc = None
+        if ok and self.mode == "poll" and proc.returncode != 0:
+            self.log(f"exited with {proc.returncode}")
+            return False
+        return ok
+
+    def _readline(self, f: IO[bytes]) -> bytes | None:
+        """The next line that fits MAX_LINE (longer ones are dropped); None at EOF."""
+        while line := f.readline(MAX_LINE + 1):
+            if len(line) <= MAX_LINE or line.endswith(b"\n"):
+                return line
+            self._warn(f"dropping stdout lines longer than {MAX_LINE} bytes")
+            while (rest := f.readline(MAX_LINE + 1)) and not rest.endswith(b"\n"):
+                pass
+        return None
+
+    def _hello(self, line: bytes) -> None:
+        name, fields = parse_hello(line)
+        if name != self.name:
+            self._warn(f"hello names itself {name!r}; its fields are stored as sensor {self.name!r}")
+        assert self.ctx is not None
+        try:
+            self.ctx.declare(self.name, {f: r for f, (_, r) in fields.items()})
+        except ValueError as e:  # e.g. a field another sensor owns
+            raise HelloError(str(e)) from None
+        with self.lock:
+            self.fields = fields
+
+    def _line(self, line: bytes) -> None:
+        if not line.strip():
+            return
+        try:
+            msg = json.loads(line)
+        except ValueError:
+            self._warn("dropping stdout lines that are not JSON")
+            return
+        if not isinstance(msg, dict) or not ("fields" in msg or "wake" in msg):
+            self._warn('dropping lines without "fields" or "wake"')
+            return
+        if isinstance(vals := msg.get("fields"), dict):
+            with self.lock:
+                for f, v in vals.items():
+                    spec = self.fields.get(f)
+                    if spec is None:
+                        self._warn(f"rejecting field {f!r}: not declared in the hello")
+                    elif not valid(spec[0], v):
+                        self._warn(f"rejecting a value of {f!r}: not a {spec[0]}")
+                    elif len(vs := self.readings.setdefault(f, [])) < READINGS_MAX:
+                        vs.append(v)
+        if "wake" in msg:
+            self._wake(msg["wake"])
+
+    def _wake(self, w: Any) -> None:
+        kind, text = (w.get("kind"), w.get("text")) if isinstance(w, dict) else (None, None)
+        if not isinstance(kind, str) or not KIND.fullmatch(kind) or kind in CORE_KINDS:
+            self._warn(f"rejecting a wake: kind must be a lower-case name other than {sorted(CORE_KINDS)}")
+            return
+        if not isinstance(text, str) or not text:
+            self._warn("rejecting a wake without text")
+            return
+        gap = w.get("gap_s", 600)
+        c = Candidate(kind, f"from sensor {self.name}", float(gap) if _number(gap) else 600.0, text[:WAKE_TEXT_MAX])
+        with self.lock:
+            self.candidates.append(c)
+
+    def _stderr(self, f: IO[bytes]) -> None:
+        with f:
+            for line in f:
+                if text := line.decode(errors="replace").rstrip():
+                    self.log(f"stderr: {text[:500]}")
+
+    def _kill(self, proc: subprocess.Popen, why: str = "") -> None:
+        if proc.poll() is not None:
+            return
+        if why:
+            self.log(f"killing it: {why}")
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(proc.pid, signal.SIGTERM)
+        try:
+            proc.wait(2)
+        except subprocess.TimeoutExpired:
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(proc.pid, signal.SIGKILL)

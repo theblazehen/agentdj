@@ -73,6 +73,12 @@ Contrib plugins (`gaze`, `room`, `phone`, `heartrate`) are enabled the same way,
 `[sensors] enabled`, and configured in `[sensors.<name>]` (`room` needs `host` and `path`, `phone`
 needs `model`).
 
+Any executable can be a sensor too: give it a `[sensors.<name>]` table with a `command` and enable
+`<name>`. It prints JSON lines (a hello declaring its fields and their retention, then readings and
+optional wakes), either as a long-running process (`mode = "stream"`) or run every `interval_s`
+(`mode = "poll"`). See [docs/exec-sensors.md](docs/exec-sensors.md) and the example
+`examples/sensors/loadavg.sh`.
+
 What is stored: every 10 s each sensor's numbers go into a SQLite database
 (`~/.local/share/agentdj/agentdj.db`). Each sensor declares per field whether it is kept (`raw`),
 kept for `aggregated_days` and then only as per-track aggregates (`aggregated`), or never written

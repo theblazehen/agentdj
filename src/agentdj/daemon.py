@@ -69,6 +69,17 @@ def _stderr(msg: str) -> None:
     print(f"{time.strftime('%H:%M:%S')} {msg}", file=sys.stderr, flush=True)
 
 
+def sensor_from_config(cfg: Mapping[str, Any], name: str) -> Sensor:
+    """The sensor enabled as `name`: an exec sensor when its `[sensors.<name>]` table has a
+    `command`, otherwise the sensor plugin registered under that name."""
+    section = cfgmod.section(cfg, "sensors", name)  # type: ignore[arg-type]
+    if "command" in section:
+        from agentdj.sensors.exec import ExecSensor
+
+        return ExecSensor(name, section)
+    return load_plugin("sensor", name)(section)
+
+
 @dataclass
 class _Cmd:
     name: str
@@ -144,7 +155,7 @@ class Daemon:
 
         player = make("player", "player", cfg["player"]["use"])
         catalog = make("catalog", "catalog", cfg["catalog"]["use"])
-        sensors = [make("sensor", "sensors", n) for n in cfg["sensors"]["enabled"]]
+        sensors = [sensor_from_config(cfg, n) for n in cfg["sensors"]["enabled"]]
         analyzer = make("analyzer", "analyzer", cfg["analyzer"]["use"]) if cfg["analyzer"]["use"] else None
         if analyzer is not None and not analyzer.available():
             _stderr(f"analyzer {cfg['analyzer']['use']}: not available (missing extra or models); analysis off")
@@ -157,7 +168,7 @@ class Daemon:
     def start(self, serve: bool = True) -> None:
         for s in self.sensors:
             self.store.declare(s.name, s.retention)
-        ctx = SensorContext(self.bus, self.tap, self._record, self.store.calib, self.log)
+        ctx = SensorContext(self.bus, self.tap, self._record, self.store.calib, self.log, self.store.declare)
         for s in self.sensors:
             try:
                 s.start(ctx)

@@ -64,6 +64,7 @@ class SensorContext:                          # given to start()
     record(kind, row) -> None                 # derived rows: "typed", "calib.<name>"; store whitelists keys
     calib(kind, limit) -> list[dict]          # calibration samples kept across restarts
     log(msg) -> None
+    declare(sensor, retention) -> None        # fields learned after start (exec sensors' hello)
 
 class Player(Protocol):                       # group "agentdj.players"
     end_reliability: Mapping[EndReason, Reliability]   # declared: "exact" | "heuristic"
@@ -102,6 +103,16 @@ v0.1 ships: sensors `input`, `window`, `face`, `mic`, `playback`, `typing`; play
 agentdj.analyzers.essentia ID URL`, result cached by videoId); learner `bandit` (reward, lane
 Thompson bandit, permutation test). `agentdj_contrib` ships `gaze`, `room`, `phone`, `heartrate`,
 all off by default.
+
+Exec sensors: a `[sensors.<name>]` table with a `command` makes `<name>` an `ExecSensor`
+(`agentdj.sensors.exec`), the one built-in adapter that runs any executable as a sensor, like
+Telegraf's exec/execd. The process prints JSON lines: a hello declaring each field's type and
+retention (passed to the store through `SensorContext.declare`, so it is enforced like any
+sensor's), then readings and optional wakes. `stream` mode keeps one process running (restarted
+with doubling backoff when it exits, killed on stop); `poll` mode runs it every `interval_s` with a
+timeout. Undeclared fields and wrongly typed values are rejected; wake text is sensor text. The
+process runs on the adapter's threads and `take()`/`poll()` only read memory, so it cannot stall
+the tick. Protocol and examples: `docs/exec-sensors.md`.
 
 Heavy imports (mediapipe, onnxruntime, model2vec, essentia) happen inside `start()` or the
 analyzer subprocess, so the declared retention of every sensor can be read without them.

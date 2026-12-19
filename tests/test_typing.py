@@ -74,7 +74,9 @@ def key_events(text: str) -> bytes:
 def setup(tmp_path):
     store = Store(tmp_path / "t.db", log=lambda m: None)
     logs: list[str] = []
-    ctx = SensorContext(Bus(), TypingTap(), lambda kind, row: store.add_typed(row), store.calib, logs.append)
+    ctx = SensorContext(
+        Bus(), TypingTap(), lambda kind, row: store.add_typed(row), store.calib, logs.append, store.declare
+    )
     typing = TypingSensor({}, model=FakeModel())
     typing.ctx = ctx
     ctx.typing.open()  # what TypingSensor.run does once the model is ready, without its minute loop
@@ -127,7 +129,7 @@ def test_backspace_and_shortcuts_edit_the_tap(setup):
 
 def test_tap_keeps_nothing_without_a_typing_sensor():
     tap = TypingTap()
-    ctx = SensorContext(Bus(), tap, lambda *a: None, lambda *a: [], lambda m: None)
+    ctx = SensorContext(Bus(), tap, lambda *a: None, lambda *a: [], lambda m: None, lambda *a: None)
     inp = InputSensor({})
     inp.ctx = ctx
     inp.feed("kbd", key_events("nobody is listening here"), 1.0)
@@ -159,7 +161,7 @@ def test_per_play_fold(setup):
 
 def test_tap_opens_only_while_the_typing_sensor_runs(monkeypatch):
     tap = TypingTap()
-    ctx = SensorContext(Bus(), tap, lambda *a: None, lambda *a: [], lambda m: None)
+    ctx = SensorContext(Bus(), tap, lambda *a: None, lambda *a: [], lambda m: None, lambda *a: None)
     monkeypatch.setitem(sys.modules, "model2vec", None)  # the [typing] extra is missing
     broken = TypingSensor({})
     broken.start(ctx)

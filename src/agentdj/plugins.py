@@ -160,6 +160,9 @@ class SensorContext:
     record: Callable[[str, dict], None]  # derived rows: "typed", "calib.<name>"
     calib: Callable[[str, int], list[dict]]  # stored calibration samples, newest last
     log: Callable[[str], None]
+    # register (sensor, {field: retention}) with the store, for sensors that learn their fields
+    # after start (exec sensors, from their hello); raises ValueError for a field another owns
+    declare: Callable[[str, Mapping[str, Retention]], None]
 
 
 @runtime_checkable
