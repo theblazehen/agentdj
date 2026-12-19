@@ -1,0 +1,183 @@
+"""The MCP server over in-memory pipes, against an in-process daemon with fakes."""
+
+import json
+import os
+import queue
+import threading
+
+import pytest
+
+from agentdj.mcp_server import McpServer
+from tests.conftest import FakePlayer, until
+
+
+class Session:
+    def __init__(self, sock: str, channel: bool) -> None:
+        a_r, a_w = os.pipe()
+        b_r, b_w = os.pipe()
+        self.to_server = os.fdopen(a_w, "wb")
+        self.from_server = os.fdopen(b_r, "rb")
+        self.server = McpServer(sock, claude_channel=channel, inp=os.fdopen(a_r, "rb"), out=os.fdopen(b_w, "wb"))
+        threading.Thread(target=self.server.serve, daemon=True).start()
+        self.msgs: queue.Queue = queue.Queue()
+        self.pending: list[dict] = []
+        threading.Thread(target=self._read, daemon=True).start()
+        self.rid = 0
+
+    def _read(self) -> None:
+        for line in self.from_server:
+            self.msgs.put(json.loads(line))
+
+    def send(self, msg: dict) -> None:
+        self.to_server.write(json.dumps(msg).encode() + b"\n")
+        self.to_server.flush()
+
+    def next(self, pred, timeout: float = 10.0) -> dict:
+        for i, m in enumerate(self.pending):
+            if pred(m):
+                return self.pending.pop(i)
+        while True:
+            m = self.msgs.get(timeout=timeout)
+            if pred(m):
+                return m
+            self.pending.append(m)
+
+    def request(self, method: str, params: dict | None = None, timeout: float = 10.0) -> dict:
+        self.rid += 1
+        rid = self.rid
+        self.send({"jsonrpc": "2.0", "id": rid, "method": method, "params": params or {}})
+        return self.next(lambda m: m.get("id") == rid, timeout)
+
+    def tool(self, name: str, **args) -> dict:
+        res = self.request("tools/call", {"name": name, "arguments": args}, timeout=30)["result"]
+        return {"text": res["content"][0]["text"], "error": res["isError"]}
+
+    def start(self) -> dict:
+        init = self.request(
+            "initialize",
+            {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "test", "version": "0"}},
+        )
+        self.send({"jsonrpc": "2.0", "method": "notifications/initialized"})
+        return init
+
+    def close(self) -> None:
+        self.to_server.close()
+
+
+@pytest.fixture
+def session(make_daemon):
+    made = []
+
+    def make(channel=False, **kw):
+        d = make_daemon(**kw)
+        s = Session(d.cfg["daemon"]["socket"], channel)
+        made.append(s)
+        return d, s
+
+    yield make
+    for s in made:
+        s.close()
+
+
+def test_initialize_capabilities(session):
+    _, s = session()
+    r = s.start()["result"]
+    assert r["protocolVersion"] == "2025-06-18" and r["serverInfo"]["name"] == "agentdj"
+    assert r["capabilities"] == {"tools": {}, "resources": {}}
+    assert "wait" in r["instructions"]
+    assert s.request("ping")["result"] == {}
+    assert s.request("nope/nothing")["error"]["code"] == -32601
+
+
+def test_channel_capability_declared(session):
+    _, s = session(channel=True)
+    r = s.start()["result"]
+    assert r["capabilities"]["experimental"] == {"claude/channel": {}}
+    assert "<channel source=" in r["instructions"]
+
+
+def test_tools_list(session):
+    _, s = session()
+    s.start()
+    names = {t["name"] for t in s.request("tools/list")["result"]["tools"]}
+    assert names == {
+        "status",
+        "queue",
+        "search",
+        "analyze",
+        "similar",
+        "history",
+        "feedback",
+        "skip",
+        "pause",
+        "volume",
+        "wait",
+    }
+
+
+def test_queue_tool_and_artist_guard(session):
+    d, s = session()
+    s.start()
+    r = s.tool("queue", query="voodoo")
+    assert "not queued" in r["text"] and d.store.pick() is None
+    r = s.tool("queue", query="voodoo prodigy", tag="probe", why="energy")
+    assert "queued next: Voodoo People — The Prodigy" in r["text"]
+    assert d.store.pick()["why"] == "energy"
+    r = s.tool("search", query="voodoo")
+    assert "Voodoo Child — Jimi Hendrix" in r["text"]
+    assert s.tool("queue", query="zzz")["error"]  # no hits: an error result, not a protocol error
+
+
+def test_wakes_are_pushed_and_waitable(session):
+    player = FakePlayer()
+    d, s = session(channel=True, player=player)
+    s.start()
+    until(lambda: d.store.q("SELECT 1 FROM wakes WHERE kind = 'stopped'"))
+    until(lambda: "nothing yet" in s.tool("wait", timeout_s=0.2)["text"])  # drain the startup "stopped" wake
+    s.tool("queue", query="voodoo prodigy")
+    until(lambda: d.cur)
+    note = s.next(lambda m: m.get("method") == "notifications/agentdj/wake" and m["params"]["kind"] == "track")
+    assert note["params"]["text"].startswith("now: Voodoo People — The Prodigy")
+    chan = s.next(
+        lambda m: m.get("method") == "notifications/claude/channel" and m["params"]["meta"]["kind"] == "track"
+    )
+    assert chan["params"]["content"] == note["params"]["text"]
+    assert chan["params"]["meta"] == {"kind": "track", "wake_id": str(note["params"]["id"])}
+    r = s.tool("wait", timeout_s=5)
+    assert r["text"].startswith("WAKE track | now: Voodoo People")
+    s.tool("feedback", kind="say", text="love this one")
+    r = s.tool("wait", timeout_s=5)
+    assert 'WAKE feedback | you said: "love this one"' in r["text"]
+    assert "nothing yet" in s.tool("wait", timeout_s=0.2)["text"]
+
+
+def test_controls(session):
+    player = FakePlayer()
+    d, s = session(player=player)
+    s.start()
+    s.tool("queue", query="voodoo prodigy")
+    until(lambda: d.cur)
+    s.tool("pause")
+    assert player.paused
+    s.tool("volume", delta=5)
+    assert player.volume == 75
+    s.tool("queue", query="opus prydz")
+    until(lambda: player.state().ahead)
+    s.tool("skip")
+    until(lambda: d.cur["key"] == "Opus — Eric Prydz")
+    assert d.store.plays()[-1]["ended"] == "agent_skip"
+    assert "playing: Opus — Eric Prydz" in s.tool("status")["text"] or "paused: Opus" in s.tool("status")["text"]
+    assert "Voodoo People — The Prodigy" in s.tool("history")["text"]
+
+
+def test_resources(session, tmp_path):
+    _d, s = session()
+    s.start()
+    uris = {r["uri"] for r in s.request("resources/list")["result"]["resources"]}
+    assert uris == {"agentdj://plays/recent", "agentdj://notes"}
+    (tmp_path / "notes.md").write_text("# DJ notes\nno screechy synths in focus time\n")
+    c = s.request("resources/read", {"uri": "agentdj://notes"})["result"]["contents"][0]
+    assert "screechy" in c["text"] and c["mimeType"] == "text/markdown"
+    c = s.request("resources/read", {"uri": "agentdj://plays/recent"})["result"]["contents"][0]
+    assert c["text"] == "no plays yet"
+    assert s.request("resources/read", {"uri": "agentdj://nope"})["error"]["code"] == -32002
