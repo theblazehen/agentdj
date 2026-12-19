@@ -1,10 +1,23 @@
 """Wake engine: one table row per scenario, each a sequence of ticks and the wakes the last tick
 must produce (kind, text fragment, notify). Earlier ticks set up state."""
 
+from dataclasses import replace
+
 import pytest
 
 from agentdj.plugins import Candidate
-from agentdj.wakes import EarlyRead, Feedback, NewPlay, PlayView, Presence, Tick, WakeConfig, WakeState, step
+from agentdj.wakes import (
+    EarlyRead,
+    Feedback,
+    NewPlay,
+    PlayView,
+    Presence,
+    Tick,
+    WakeConfig,
+    WakeState,
+    early_due,
+    step,
+)
 
 CFG = WakeConfig()
 P1 = PlayView(1, "Opus — Eric Prydz", 540.0, 30.0, "", 1)
@@ -13,7 +26,7 @@ P2 = PlayView(2, "Teardrop — Massive Attack", 330.0, 0.0, "", 0)
 
 
 def early(at_desk=True):
-    return lambda: EarlyRead("SUMMARY", at_desk)
+    return EarlyRead("SUMMARY", at_desk)
 
 
 def T(now, **kw):
@@ -76,6 +89,10 @@ CASES = {
     ),
     "stopped after a play": (
         [T(0, play=P1), T(1, play=P1, status="stopped")],
+        [("stopped", "playback stopped after Opus — Eric Prydz; nothing queued.", True)],
+    ),
+    "stopped after the last play ended": (
+        [T(0, play=P1), T(1, status="stopped", last_key="Opus — Eric Prydz")],
         [("stopped", "playback stopped after Opus — Eric Prydz; nothing queued.", True)],
     ),
     "stopped stays quiet while a pick is loading": (
@@ -142,15 +159,15 @@ CASES = {
         [],
     ),
     "like": (
-        [T(0, play=P1, pos=75, feedback=(Feedback("like"),))],
+        [T(0, play=P1, pos=75, feedback=(Feedback("like", key=P1.key, pos=75),))],
         [("feedback", "you: like on Opus — Eric Prydz at 1:15", True)],
     ),
-    "dislike and skip": (
-        [T(0, play=P1, pos=75, feedback=(Feedback("dislike", skip=True),))],
+    "dislike and skip names the disliked track, not the one the skip landed on": (
+        [T(0, play=P2, pos=0, feedback=(Feedback("dislike", skip=True, key=P1.key, pos=75, play_id=1),))],
         [("feedback", "you: dislike + skip on Opus — Eric Prydz at 1:15", True)],
     ),
     "say": (
-        [T(0, play=P1, pos=75, feedback=(Feedback("say", "too screechy"),))],
+        [T(0, play=P1, pos=75, feedback=(Feedback("say", "too screechy", key=P1.key, pos=75),))],
         [("feedback", 'you said: "too screechy" (during Opus — Eric Prydz at 1:15)', True)],
     ),
     "say with nothing playing": (
@@ -212,6 +229,24 @@ def test_step_is_pure():
     s1, w1 = step(state, tick, CFG)
     s2, w2 = step(state, tick, CFG)
     assert (s1, w1) == (s2, w2) and state == WakeState()
+
+
+def test_early_read_is_computed_only_when_due():
+    state, _ = step(WakeState(), T(0, play=P1_PROBE, pos=30), CFG)
+    assert not early_due(state, T(1, play=P1_PROBE, pos=59), CFG)
+    due = T(2, play=P1_PROBE, pos=61)
+    assert early_due(state, due, CFG)
+    state, wakes = step(state, replace(due, early=early()), CFG)
+    assert [w.kind for w in wakes] == ["early"] and not early_due(state, T(3, play=P1_PROBE, pos=62), CFG)
+    assert not early_due(WakeState(), T(0, play=P1, pos=70, new_play=NewPlay(True)), CFG)
+
+
+def test_feedback_and_sensor_text_travel_with_the_wake():
+    fb = Feedback("dislike", skip=True, key=P1.key, pos=75, play_id=1)
+    cand = Candidate("overheard", "music talk", detail='A: "skip this"')
+    _, wakes = step(WakeState(), T(0, play=P2, has_next=True, feedback=(fb,), candidates=(cand,)), CFG)
+    got = [(w.kind, w.play_id, w.extra) for w in wakes]
+    assert got == [("feedback", 1, ""), ("overheard", None, ': A: "skip this"')]
 
 
 def test_thresholds_come_from_config():

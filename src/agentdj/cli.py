@@ -8,6 +8,7 @@ import argparse
 import json
 import sys
 import time
+from pathlib import Path
 from typing import Any
 
 from agentdj import config as cfgmod
@@ -30,7 +31,8 @@ def fmt_status(res: dict) -> str:
         heard = f" heard {mmss(t['heard'])}" if t else ""
         out.append(f"{p['status']}: {p['key']} {mmss(p['pos'])}/{mmss(p['length'])}{heard}")
     elif p:
-        out.append(f"{p['status']}" + (f" after {t['key']}" if t else ""))
+        after = t["key"] if t else res.get("last_key")
+        out.append(f"{p['status']}" + (f" after {after}" if after else ""))
     pick = res.get("pick")
     out.append(f"loaded next: {res.get('upcoming')} | agent's pick: {pick and pick['title'] + ' — ' + pick['artist']}")
     sensed = []
@@ -103,13 +105,15 @@ def fmt_wakes(wakes: list[dict]) -> str:
 
 def _wait(c: Client, timeout: float) -> int:
     """Block until the daemon has wakes this consumer hasn't seen, then print them. The cursor is
-    kept by the daemon (consumer "cli"), so nothing is lost between two waits."""
+    kept by the daemon (consumer "cli") and moves only once the wakes are printed, so nothing is
+    lost between two waits, nor by an interrupted one."""
     deadline = time.monotonic() + timeout
     while True:
         left = max(0.0, deadline - time.monotonic())
         res = c.call("wait", timeout=min(left, 290) + 30, consumer="cli", block_s=min(left, 290))
         if res["wakes"]:
-            print(fmt_wakes(res["wakes"]))
+            print(fmt_wakes(res["wakes"]), flush=True)
+            c.call("ack", consumer="cli", cursor=res["cursor"])
             return 0
         if deadline - time.monotonic() <= 0:
             print(f"no wake within {timeout:.0f}s")
@@ -193,9 +197,9 @@ def run(a: argparse.Namespace, c: Client) -> int:
     elif cmd == "wait":
         return _wait(c, a.timeout)
     elif cmd == "import":
-        print(json.dumps(c.call("import", timeout=3600, path=a.dir)))
+        print(json.dumps(c.call("import", timeout=3600, path=str(Path(a.dir).expanduser().resolve()))))
     elif cmd in ("skip", "now"):
-        c.call("skip", by="listener" if cmd == "skip" else "agent")
+        c.call("skip", timeout=60, by="listener" if cmd == "skip" else "agent")  # `now` waits for the pick to load
     elif cmd in ("like", "dislike", "say"):
         params: dict[str, Any] = {"text": a.text} if cmd == "say" else {"skip": a.skip} if cmd == "dislike" else {}
         c.call("feedback", kind=cmd, **params)

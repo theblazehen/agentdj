@@ -34,12 +34,13 @@ class Ridge:
         self.samples = list(samples)[-self.KEEP :]
         self.model: tuple[Any, Any, Any] | None = None
         self.err: float | None = None
-        self.fitted_n = 0
+        self.new = 0  # samples added since the last fit (the window itself stops growing at KEEP)
         self.fit()
 
     def add(self, s: Mapping[str, Any]) -> bool:
         self.samples = [*self.samples, s][-self.KEEP :]
-        if len(self.samples) - self.fitted_n >= 10:
+        self.new += 1
+        if self.new >= 10:
             return self.fit()
         return False
 
@@ -62,7 +63,7 @@ class Ridge:
             np.linalg.norm(Z[fold == k] @ solve(Z[fold != k], Y[fold != k]) - Y[fold == k], axis=1) for k in range(5)
         ]
         self.err = float(np.median(np.concatenate(errs)))
-        self.model, self.fitted_n = (mu, sd, solve(Z, Y)), n
+        self.model, self.new = (mu, sd, solve(Z, Y)), 0
         return True
 
     def predict(self, feat: Sequence[float]) -> tuple[float, float] | None:

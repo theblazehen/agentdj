@@ -272,7 +272,13 @@ def lane(x: Mapping[str, Any], features: Mapping[str, dict]) -> str | None:
 
 def daypart(t: float) -> str:
     h = time.localtime(t).tm_hour
-    return "morning" if 5 <= h < 12 else "afternoon" if h < 17 else "evening" if h < 22 else "night"
+    if 5 <= h < 12:
+        return "morning"
+    if 12 <= h < 17:
+        return "afternoon"
+    if 17 <= h < 22:
+        return "evening"
+    return "night"  # 22:00 to 04:59, across midnight
 
 
 def posteriors(rows: list[tuple[dict, float | None, str | None]], context: tuple[str, bool], now: float) -> dict:

@@ -44,6 +44,8 @@ class MpvPlayer:
         self.child: subprocess.Popen | None = None
         self.ended: list[Ended] = []
         self.entries: dict[int, str] = {}  # mpv playlist entry id -> filename
+        # end-file events for entry ids not seen yet (a load can fail before we list the playlist)
+        self.orphans: dict[int, tuple[EndReason, str]] = {}
 
     # -- connection
 
@@ -118,12 +120,21 @@ class MpvPlayer:
             raise MpvError("mpv went away")
 
     def _event(self, msg: dict) -> None:
-        if msg["event"] != "end-file":
+        if msg["event"] != "end-file" or (reason := REASONS.get(msg.get("reason", ""))) is None:
             return
-        url = self.entries.get(msg.get("playlist_entry_id", -1))
-        reason = REASONS.get(msg.get("reason", ""))
-        if url and reason:
-            self.ended.append(Ended(url, reason, msg.get("file_error", "")))
+        eid, detail = msg.get("playlist_entry_id", -1), msg.get("file_error", "")
+        if url := self.entries.get(eid):
+            self.ended.append(Ended(url, reason, detail))
+        elif eid >= 0 and len(self.orphans) < 50:
+            self.orphans[eid] = (reason, detail)
+
+    def _register(self, playlist: list[dict]) -> None:
+        with self.lock:
+            for e in playlist:
+                if "id" in e:
+                    self.entries[e["id"]] = e["filename"]
+                    if o := self.orphans.pop(e["id"], None):
+                        self.ended.append(Ended(e["filename"], *o))
 
     def get(self, prop: str) -> Any:
         return self.cmd(["get_property", prop])
@@ -133,9 +144,7 @@ class MpvPlayer:
     def state(self) -> PlayerState:
         idle = self.get("idle-active")
         playlist = self.get("playlist") or []
-        for e in playlist:
-            if "id" in e:
-                self.entries[e["id"]] = e["filename"]
+        self._register(playlist)
         cur_i = next((i for i, e in enumerate(playlist) if e.get("current")), -1)
         current = None if idle or cur_i < 0 else playlist[cur_i]["filename"]
         return PlayerState(
@@ -154,12 +163,14 @@ class MpvPlayer:
             self.cmd(["playlist-remove", i])
         for _ in range(max(cur_i, 0)):  # entries already played
             self.cmd(["playlist-remove", 0])
-        self.cmd({"name": "loadfile", "url": url, "flags": "append-play", "options": {"force-media-title": title}})
+        added = self.cmd(
+            {"name": "loadfile", "url": url, "flags": "append-play", "options": {"force-media-title": title}}
+        )
+        if isinstance(added, dict) and "playlist_entry_id" in added:  # mpv >= 0.38 says which entry it added
+            self._register([{"id": added["playlist_entry_id"], "filename": url}])
         if self.get("idle-active"):  # a skip past the last entry leaves mpv idle; append-play won't restart it
             self.cmd(["playlist-play-index", (self.get("playlist-count") or 1) - 1])
-        for e in self.get("playlist") or []:
-            if "id" in e:
-                self.entries[e["id"]] = e["filename"]
+        self._register(self.get("playlist") or [])
 
     def take_ended(self) -> list[Ended]:
         with self.lock:

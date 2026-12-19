@@ -21,16 +21,37 @@ def is_video_id(s: str) -> bool:
     return bool(VIDEO_ID.fullmatch(s))
 
 
-GENERIC = {"the", "and", "feat"}  # words shared by too many artist names to identify one
+# words too common to identify an artist by
+STOPWORDS = {
+    "the",
+    "and",
+    "feat",
+    "ft",
+    "of",
+    "in",
+    "on",
+    "to",
+    "a",
+    "an",
+    "my",
+    "me",
+    "it",
+    "is",
+    "be",
+    "by",
+    "we",
+    "no",
+}
 
 
 def _words(s: str) -> set[str]:
-    return set(re.findall(r"[a-z0-9]{3,}", s.lower())) - GENERIC
+    return {w for w in re.findall(r"\w{2,}", s.lower()) if w not in STOPWORDS}
 
 
 def artist_ok(query: str, track: Track) -> bool:
     """Artist guard: a search hit is only queued when the query names one of its artists (a word of
-    three or more characters in common), so a vague query can't queue a random cover."""
+    two or more letters or digits in common, any script, stopwords aside), so a vague query can't
+    queue a random cover."""
     return bool(_words(query) & _words(" ".join(track.artists)))
 
 
@@ -116,19 +137,26 @@ def plan_ahead(
     fallback, so a skip never lands on silence.
 
     `loaded` maps player URLs to the pick they were loaded for (plus "loaded_at"); `failed` holds
-    track keys that could not be loaded."""
+    track keys that could not be loaded. The pick comes first: loading it replaces whatever is
+    ahead. A stream URL older than stale_s is resolved once more; when that fails (its key joins
+    `failed`), the entry counts as nothing ahead."""
     ahead = st.ahead if st.current else ()  # an idle player keeps finished entries; nothing is ahead
-    upcoming = [loaded.get(u, {}).get("key") for u in ahead]
     nxt = loaded.get(ahead[0]) if ahead else None
-    if nxt and now - nxt.get("loaded_at", 0) > stale_s:
-        return Reresolve(Pick.from_dict(nxt))
+    stale = nxt is not None and now - nxt.get("loaded_at", 0) > stale_s
+    if stale and nxt.get("key") in failed:
+        ahead, nxt, stale = (), None, False
+    upcoming = [loaded.get(u, {}).get("key") for u in ahead]
     k = pick.key if pick else None
     if pick and k not in failed and k != cur_key:
         if upcoming != [k]:
             return Load(pick)
+        if stale:
+            return Reresolve(pick)
         if nxt and nxt.get("tag") == "fallback" and pick.tag != "fallback":
             return Adopt(ahead[0], pick)
         return None
+    if stale:
+        return Reresolve(Pick.from_dict(nxt))
     if not upcoming:
         return NeedFallback()
     return None

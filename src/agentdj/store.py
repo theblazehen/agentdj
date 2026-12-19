@@ -4,6 +4,7 @@ a lock. See docs/design.md for the schema and the retention model."""
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 import threading
 import time
@@ -14,8 +15,9 @@ from pathlib import Path
 from typing import Any
 
 from agentdj.plugins import Retention
+from agentdj.sensors.typing import CONCEPTS, PROTOTYPES
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT);
@@ -35,7 +37,7 @@ CREATE TABLE IF NOT EXISTS fields(name TEXT PRIMARY KEY, sensor TEXT NOT NULL, r
 CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY, t REAL NOT NULL, kind TEXT NOT NULL, play_id INTEGER, data TEXT);
 CREATE TABLE IF NOT EXISTS wakes(
     id INTEGER PRIMARY KEY, t REAL NOT NULL, kind TEXT NOT NULL, text TEXT NOT NULL, notify INTEGER NOT NULL,
-    play_id INTEGER);
+    play_id INTEGER, extra TEXT);
 CREATE TABLE IF NOT EXISTS cursors(name TEXT PRIMARY KEY, wake_id INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS feedback(
     id INTEGER PRIMARY KEY, t REAL NOT NULL, play_id INTEGER, kind TEXT NOT NULL, text TEXT, pos REAL);
@@ -50,9 +52,72 @@ CREATE TABLE IF NOT EXISTS loaded(url TEXT PRIMARY KEY, data TEXT NOT NULL, load
 CREATE TABLE IF NOT EXISTS queue(slot TEXT PRIMARY KEY, data TEXT NOT NULL, t REAL NOT NULL);
 """
 
-# Derived per-minute typing values; there is deliberately no column for the text itself.
+# Derived per-minute typing values; there is deliberately no column for the text itself, and every
+# text-typed value is checked against this schema: labels and concept names from the typing
+# sensor's fixed sets, numbers where numbers belong, topic entries single vocabulary tokens.
 TYPED_KEYS = ("t", "words", "label", "topic", "topic_sim", "concepts", "stats", "scores", "emb")
 TYPED_STATS = ("chars", "word_len", "questions", "exclaims", "lines", "code_frac", "digit_frac", "caps_frac", "swears")
+TYPED_LABELS = frozenset(PROTOTYPES)
+TYPED_CONCEPTS = frozenset(CONCEPTS)
+TYPING_FOLD_COUNTS = ("minutes", "words", "questions", "exclaims", "swears", "lines")
+TOKEN = re.compile(r"\S{1,40}")
+STRICTNESS: dict[str, int] = {"raw": 0, "aggregated": 1, "discarded": 2}
+
+
+def _number(v: Any) -> bool:
+    return isinstance(v, int | float) and not isinstance(v, bool)
+
+
+def _scores(name: str, d: Any, allowed: frozenset[str]) -> None:
+    if d is None:
+        return
+    if not isinstance(d, Mapping) or set(d) - allowed or not all(_number(v) for v in d.values()):
+        raise ValueError(f"typed: {name} must map known names to numbers")
+
+
+def _topic(topic: Any) -> None:
+    if topic is None:
+        return
+    if (
+        not isinstance(topic, list)
+        or len(topic) > 50
+        or not all(isinstance(w, str) and TOKEN.fullmatch(w) for w in topic)
+    ):
+        raise ValueError("typed: topic must be single vocabulary words")
+
+
+def check_typed(row: Mapping[str, Any]) -> None:
+    """Raise ValueError unless `row` is one minute of derived typing values (see TYPED_KEYS)."""
+    unknown = set(row) - set(TYPED_KEYS)
+    if unknown:
+        raise ValueError(f"typed: refusing non-derived keys {sorted(unknown)}")
+    if not _number(row.get("t")) or not _number(row.get("words")):
+        raise ValueError("typed: t and words must be numbers")
+    if row.get("label") is not None and row["label"] not in TYPED_LABELS:
+        raise ValueError("typed: label must be one of the typing labels")
+    _topic(row.get("topic"))
+    if row.get("topic_sim") is not None and not _number(row["topic_sim"]):
+        raise ValueError("typed: topic_sim must be a number")
+    _scores("concepts", row.get("concepts"), TYPED_CONCEPTS)
+    _scores("scores", row.get("scores"), TYPED_LABELS)
+    _scores("stats", row.get("stats"), frozenset(TYPED_STATS))
+    emb = row.get("emb")
+    if emb is not None and (not isinstance(emb, list) or not all(_number(v) for v in emb)):
+        raise ValueError("typed: emb must be a list of numbers")
+
+
+def check_typing_fold(fold: Mapping[str, Any]) -> None:
+    """Raise ValueError unless `fold` is a per-play typing fold (summary.typing_fold) of derived
+    values only."""
+    if set(fold) - {*TYPING_FOLD_COUNTS, "topic", "concepts", "labels"}:
+        raise ValueError("typing fold: unknown keys")
+    if not all(_number(fold.get(k, 0)) for k in TYPING_FOLD_COUNTS):
+        raise ValueError("typing fold: counts must be numbers")
+    _topic(fold.get("topic"))
+    _scores("concepts", fold.get("concepts"), TYPED_CONCEPTS)
+    _scores("labels", fold.get("labels"), TYPED_LABELS)
+
+
 PLAY_COLUMNS = (
     "video_id",
     "key",
@@ -76,7 +141,13 @@ def _j(v: Any) -> str | None:
 
 
 class Store:
-    def __init__(self, path: str | Path, aggregated_days: float = 2.0, log: Callable[[str], None] = print) -> None:
+    def __init__(
+        self,
+        path: str | Path,
+        aggregated_days: float = 2.0,
+        log: Callable[[str], None] = print,
+        sensor_text_h: float = 6.0,
+    ) -> None:
         self.path = str(path)
         if self.path != ":memory:":
             Path(self.path).parent.mkdir(parents=True, exist_ok=True)
@@ -84,14 +155,20 @@ class Store:
         self.db.row_factory = sqlite3.Row
         self.lock = threading.RLock()
         self.aggregated_s = aggregated_days * 86400
+        self.sensor_text_s = sensor_text_h * 3600
         self.log = log
         self._warned: set[tuple[str, str]] = set()
         with self.lock:
             self.db.execute("PRAGMA journal_mode=WAL")
             self.db.execute("PRAGMA synchronous=NORMAL")
             self.db.executescript(SCHEMA)
-            self.db.execute("INSERT OR IGNORE INTO meta VALUES ('schema_version', ?)", (str(SCHEMA_VERSION),))
+            if "extra" not in {r["name"] for r in self.db.execute("PRAGMA table_info(wakes)")}:  # schema 1
+                self.db.execute("ALTER TABLE wakes ADD COLUMN extra TEXT")
+            self.db.execute("INSERT OR REPLACE INTO meta VALUES ('schema_version', ?)", (str(SCHEMA_VERSION),))
+        # every field ever declared, with the strictest retention it was declared with: old values
+        # keep the cleanup they were written under
         self._fields = {r["name"]: (r["sensor"], r["retention"]) for r in self.q("SELECT * FROM fields")}
+        self._allowed: dict[str, str] = {}  # field -> sensor, declared in this run: what may be written
 
     def close(self) -> None:
         with self.lock:
@@ -128,34 +205,39 @@ class Store:
     # -- retention
 
     def declare(self, sensor: str, retention: Mapping[str, Retention]) -> None:
-        """Register which fields a sensor contributes and how long each is kept. A field belongs to
-        one sensor; declaring it again from another sensor is an error."""
+        """Register the fields a sensor contributes in this run and how long each is kept. Only
+        fields declared in this run are written. A field belongs to one sensor; declaring it from
+        another sensor is an error. A field's retention only ever tightens (raw, aggregated,
+        discarded): a looser declaration keeps the stricter one it had."""
         with self.lock:
             for name, ret in retention.items():
-                if ret not in ("raw", "aggregated", "discarded"):
+                if ret not in STRICTNESS:
                     raise ValueError(f"{sensor}.{name}: unknown retention {ret!r}")
                 owner = self._fields.get(name)
                 if owner and owner[0] != sensor:
                     raise ValueError(f"field {name!r} of {sensor} is already declared by {owner[0]}")
+                if owner and STRICTNESS[owner[1]] > STRICTNESS[ret]:
+                    self.log(f"store: {sensor}.{name} declared {ret}; keeping {owner[1]} as declared before")
+                    ret = owner[1]  # type: ignore[assignment]
                 self.db.execute("INSERT OR REPLACE INTO fields VALUES (?, ?, ?)", (name, sensor, ret))
                 self._fields[name] = (sensor, ret)
+                self._allowed[name] = sensor
 
     def retention(self, name: str) -> Retention | None:
         f = self._fields.get(name)
         return f[1] if f else None  # type: ignore[return-value]
 
     def filter_fields(self, sensor: str, values: Mapping[str, Any]) -> dict[str, Any]:
-        """The fields of one sensor's contribution that may be written: declared by that sensor as
-        raw or aggregated. Everything else is dropped (undeclared ones are logged once)."""
+        """The fields of one sensor's contribution that may be written: declared by that sensor in
+        this run, as raw or aggregated. Everything else is dropped (undeclared ones are logged once)."""
         out = {}
         for k, v in values.items():
-            owner = self._fields.get(k)
-            if owner is None or owner[0] != sensor:
+            if self._allowed.get(k) != sensor:
                 if (sensor, k) not in self._warned:
                     self._warned.add((sensor, k))
                     self.log(f"store: dropping undeclared field {k!r} from {sensor}")
                 continue
-            if owner[1] != "discarded":
+            if self._fields[k][1] != "discarded":
                 out[k] = v
         return out
 
@@ -171,12 +253,17 @@ class Store:
         )
 
     def prune(self, now: float) -> int:
-        """Remove aggregated fields from buckets older than the retention window."""
-        agg = [n for n, (_, ret) in self._fields.items() if ret == "aggregated"]
-        if not agg:
-            return 0
-        paths = ", ".join("?" for _ in agg)
+        """Remove aggregated fields (and fields that were aggregated before being discarded) from
+        buckets older than the retention window, and sensor text from wakes older than
+        sensor_text_h. Returns the number of buckets pruned."""
         with self.lock:
+            self.db.execute(
+                "UPDATE wakes SET extra = NULL WHERE extra IS NOT NULL AND t < ?", (now - self.sensor_text_s,)
+            )
+            agg = [n for n, (_, ret) in self._fields.items() if ret != "raw"]
+            if not agg:
+                return 0
+            paths = ", ".join("?" for _ in agg)
             cur = self.db.execute(
                 f"UPDATE buckets SET data = json_remove(data, {paths}), pruned = 1 WHERE pruned = 0 AND t < ?",
                 (*[f'$."{n}"' for n in agg], now - self.aggregated_s),
@@ -266,15 +353,20 @@ class Store:
         rows = self.q("SELECT kind, text FROM feedback WHERE play_id = ? ORDER BY id", (play_id,))
         return [f"said: {r['text']}" if r["kind"] == "say" else r["kind"] for r in rows]
 
-    def add_wake(self, t: float, kind: str, text: str, notify: bool, play_id: int | None = None) -> int:
+    def add_wake(
+        self, t: float, kind: str, text: str, notify: bool, play_id: int | None = None, extra: str = ""
+    ) -> int:
+        """`extra` is sensor text delivered after `text` and removed after sensor_text_h."""
         return self.x(
-            "INSERT INTO wakes(t, kind, text, notify, play_id) VALUES (?, ?, ?, ?, ?)",
-            (t, kind, text, int(notify), play_id),
+            "INSERT INTO wakes(t, kind, text, notify, play_id, extra) VALUES (?, ?, ?, ?, ?, ?)",
+            (t, kind, text, int(notify), play_id, extra or None),
         )
 
     def wakes_after(self, wake_id: int, limit: int = 50) -> list[dict]:
         rows = self.q(
-            "SELECT id, t, kind, text FROM wakes WHERE id > ? AND notify = 1 ORDER BY id LIMIT ?", (wake_id, limit)
+            "SELECT id, t, kind, text || COALESCE(extra, '') AS text FROM wakes WHERE id > ? AND notify = 1 "
+            "ORDER BY id LIMIT ?",
+            (wake_id, limit),
         )
         return [dict(r) for r in rows]
 
@@ -286,7 +378,11 @@ class Store:
         return rows[0]["wake_id"] if rows else None
 
     def set_cursor(self, name: str, wake_id: int) -> None:
-        self.x("INSERT OR REPLACE INTO cursors VALUES (?, ?)", (name, wake_id))
+        """Move a cursor forward (never back)."""
+        self.x(
+            "INSERT INTO cursors VALUES (?, ?) ON CONFLICT(name) DO UPDATE SET wake_id = MAX(wake_id, excluded.wake_id)",
+            (name, wake_id),
+        )
 
     # -- analyzer cache
 
@@ -322,20 +418,10 @@ class Store:
     # -- typing (derived only)
 
     def add_typed(self, row: Mapping[str, Any]) -> int:
-        """One minute of typing, as derived values only. Keys outside TYPED_KEYS (and stats outside
-        TYPED_STATS) are refused, so no text can reach the table through this call."""
-        unknown = set(row) - set(TYPED_KEYS)
-        if unknown:
-            raise ValueError(f"typed: refusing non-derived keys {sorted(unknown)}")
-        stats = row.get("stats") or {}
-        if set(stats) - set(TYPED_STATS):
-            raise ValueError(f"typed: refusing unknown stats {sorted(set(stats) - set(TYPED_STATS))}")
-        if any(not isinstance(v, int | float) for v in stats.values()):
-            raise ValueError("typed: stats must be numbers")
-        topic = row.get("topic")
-        if topic is not None and any(not isinstance(w, str) or " " in w for w in topic):
-            raise ValueError("typed: topic must be single vocabulary words")
-        emb = row.get("emb")
+        """One minute of typing, as derived values only (check_typed), so no text can reach the
+        table through this call."""
+        check_typed(row)
+        topic, stats, emb = row.get("topic"), row.get("stats"), row.get("emb")
         return self.x(
             "INSERT INTO typed(t, words, label, topic, topic_sim, concepts, stats, scores, emb) "
             "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -385,11 +471,15 @@ class Store:
         rows = self.q("SELECT * FROM loaded ORDER BY loaded_at")
         return {r["url"]: {**json.loads(r["data"]), "loaded_at": r["loaded_at"]} for r in rows}
 
-    def set_pick(self, data: Mapping[str, Any] | None) -> None:
-        if data is None:
-            self.x("DELETE FROM queue WHERE slot = 'next'")
-        else:
-            self.x("INSERT OR REPLACE INTO queue VALUES ('next', ?, ?)", (json.dumps(data), time.time()))
+    def set_pick(self, data: Mapping[str, Any]) -> None:
+        self.x("INSERT OR REPLACE INTO queue VALUES ('next', ?, ?)", (json.dumps(data), time.time()))
+
+    def clear_pick(self, data: Mapping[str, Any]) -> bool:
+        """Remove the pick if it still is `data` (a pick queued since then stays)."""
+        with self.lock:
+            return (
+                self.db.execute("DELETE FROM queue WHERE slot = 'next' AND data = ?", (json.dumps(data),)).rowcount > 0
+            )
 
     def pick(self) -> dict | None:
         rows = self.q("SELECT data FROM queue WHERE slot = 'next'")

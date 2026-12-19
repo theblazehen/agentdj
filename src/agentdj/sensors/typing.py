@@ -177,10 +177,6 @@ class TypingSensor(BaseSensor):
         top = np.argsort(np.where(self.vocab_ok, self.vocab_vecs @ np.asarray(e, np.float32), -9.0))[::-1][:k]
         return [self.vocab[int(i)] for i in top]
 
-    def start(self, ctx: Any) -> None:
-        ctx.typing.open()
-        super().start(ctx)
-
     def take(self) -> dict[str, Any]:
         with self.lock:
             x = self.latest
@@ -218,9 +214,16 @@ class TypingSensor(BaseSensor):
         return row
 
     def run(self) -> None:
-        if self.model is None:
-            from model2vec import StaticModel
+        """Load the model, then open the typing tap; the tap closes (and drops what it holds)
+        whenever this thread ends, so it never holds text without a consumer."""
+        assert self.ctx is not None
+        try:
+            if self.model is None:
+                from model2vec import StaticModel
 
-            self._prepare(StaticModel.from_pretrained(self.model_name))
-        while not self.stopping.wait(self.minute_s):
-            self.minute(time.time())
+                self._prepare(StaticModel.from_pretrained(self.model_name))
+            self.ctx.typing.open(max_age_s=self.minute_s * 1.5)
+            while not self.stopping.wait(self.minute_s):
+                self.minute(time.time())
+        finally:
+            self.ctx.typing.close()

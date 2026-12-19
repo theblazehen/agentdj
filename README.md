@@ -63,6 +63,7 @@ notes = "~/.local/share/agentdj/notes.md"   # served to agents as a resource
 
 [retention]
 aggregated_days = 2
+sensor_text_h = 6   # sensor text in wakes (room transcript lines): delivered, then removed
 
 [wakes]
 early_tags = ["probe", "explore"]   # tags whose early read (1 min in) wakes the agent
@@ -75,8 +76,10 @@ needs `model`).
 What is stored: every 10 s each sensor's numbers go into a SQLite database
 (`~/.local/share/agentdj/agentdj.db`). Each sensor declares per field whether it is kept (`raw`),
 kept for `aggregated_days` and then only as per-track aggregates (`aggregated`), or never written
-(`discarded`). No camera frames or audio are stored. Typed text is never stored: once a minute it
-becomes an embedding, topic words, concept scores and counts, and the text is dropped.
+(`discarded`); a field's retention can be tightened later, never loosened. No camera frames or
+audio are stored. Typed text is never stored: once a minute it becomes an embedding, topic words,
+concept scores and counts, and the text is dropped. Text a sensor adds to a wake (such as a line
+overheard by the room recorder) is kept for `sensor_text_h` hours.
 
 ## Run the daemon
 
@@ -114,10 +117,11 @@ agentdj similar "teardrop massive attack"
 agentdj analyze "teardrop massive attack"
 agentdj history -n 10
 agentdj like | dislike [--skip] | skip | say "too screechy"
-agentdj pause | vol -5 | now            # now: the agent skips to its pick
+agentdj pause | vol -5 | now            # now: the agent skips to its pick, once that has loaded
 agentdj mark "coffee"
 agentdj lanes | reward -n 15 | ntest probe-a 'probe-b*' --metric kpm
-agentdj wait --timeout 3500             # block until the next wakes; the cursor persists
+agentdj wait --timeout 3500             # block until the next wakes; the cursor persists and
+                                        # moves only once the wakes are printed
 ```
 
 ## Hook up an agent

@@ -18,7 +18,7 @@ import threading
 import time
 from collections.abc import Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -52,6 +52,7 @@ from agentdj.wakes import (
     Wake,
     WakeConfig,
     WakeState,
+    early_due,
     mmss,
     step,
 )
@@ -60,6 +61,8 @@ SKIP_ENDS = {"skip": "user_skip", "dislike": "dislike_skip", "now": "agent_skip"
 PLAYER_ENDS = {"natural": "natural", "skip": "skipped_via_player_controls", "error": "error"}
 NATURAL_TAIL_S = 15  # heuristic: an end within this many seconds of the track's end was natural
 WAIT_MAX_S = 290.0
+NOW_WAIT_S = 40.0  # `now` waits this long for the agent's pick to load before giving up
+PLAYED_URLS = 200  # player entries remembered as having become a play
 
 
 def _stderr(msg: str) -> None:
@@ -103,8 +106,14 @@ class Daemon:
         self.stopping = threading.Event()
         self.bus, self.tap = Bus(), TypingTap()
         self.cur: dict[str, Any] | None = None  # the current play
+        self.last_summary: dict | None = None  # the play that ended last, for the next track wake
+        self.last_key: str | None = None
         self.ended_by: tuple[int, str] | None = None  # (play id, end reason) from our own skip
+        # a skip asked for while nothing was ahead (the player ignores it): the play to skip once
+        # an entry is loaded ahead; dropped when that play ends first
+        self.pending_skip: int | None = None
         self.ends: dict[str, Ended] = {}  # player-reported ends by URL
+        self.played_urls: dict[str, None] = {}  # player entries that became a play (ordered set)
         self.failed: set[str] = set()
         self.resolving = threading.Event()
         self.pending_failures: list[tuple[str, str]] = []
@@ -127,7 +136,8 @@ class Daemon:
 
     @classmethod
     def from_config(cls, cfg: Mapping[str, Any]) -> Daemon:
-        store = Store(cfg["daemon"]["db"], cfg["retention"]["aggregated_days"], log=_stderr)
+        ret = cfg["retention"]
+        store = Store(cfg["daemon"]["db"], ret["aggregated_days"], log=_stderr, sensor_text_h=ret["sensor_text_h"])
 
         def make(kind: str, table: str, name: str) -> Any:
             return load_plugin(kind, name)(cfgmod.section(cfg, table, name))
@@ -175,7 +185,7 @@ class Daemon:
                 s.stop()
         self.pool.shutdown(wait=False, cancel_futures=True)
         if self.cur:
-            self._save_progress()
+            self._save_progress(self.cur)
         self.player.stop()
 
     def loop(self) -> None:
@@ -228,6 +238,22 @@ class Daemon:
             if p.context:
                 self.contexts[s.name] = p.context
 
+        if not self.player_ok and now >= self.player_retry_at:
+            try:
+                self.player.start()
+                self.player_ok = True
+            except Exception as e:
+                self.player_error, self.player_retry_at = str(e), now + 10
+        st, ended = None, []
+        if self.player_ok:
+            try:
+                st = self.player.state()
+                ended = self.player.take_ended()
+            except Exception as e:
+                self.player_ok, self.player_error, self.player_retry_at = False, str(e), now + 1
+                self.log(f"player: {e}")
+        self._player_ends(ended)
+
         with self.lock:
             feedback, self.pending_feedback = self.pending_feedback, []
             failures, self.pending_failures = self.pending_failures, []
@@ -238,34 +264,17 @@ class Daemon:
             "candidates": tuple(candidates),
             "presence": self._presence(),
         }
-
-        if not self.player_ok and now >= self.player_retry_at:
-            try:
-                self.player.start()
-                self.player_ok = True
-            except Exception as e:
-                self.player_error, self.player_retry_at = str(e), now + 10
-        st = None
-        if self.player_ok:
-            try:
-                st = self.player.state()
-                for e in self.player.take_ended():
-                    self.ends[e.url] = e
-            except Exception as e:
-                self.player_ok, self.player_error, self.player_retry_at = False, str(e), now + 1
-                self.log(f"player: {e}")
         if st is None:
             return self._step(Tick(player_ok=False, player_error=self.player_error, **base))
         self.st = st
 
-        new_play = None
-        if st.current and st.title and (self.cur is None or st.current != self.cur["url"]):
-            new_play = self._new_play(st, now)
-        self.first_read = False
-
+        new_play = self._sync_play(st, now)
         pick_d = self.store.pick()
         pick = Pick.from_dict(pick_d) if pick_d else None
-        self._keep_ahead(st, pick, now)
+        self._keep_ahead(st, pick_d, pick, now)
+        if self.pending_skip is not None and self.cur and self.cur["id"] == self.pending_skip and st.ahead:
+            self.pending_skip = None
+            self.player.skip()
 
         cur = self.cur
         if cur and st.status == "playing" and st.current == cur["url"]:
@@ -278,17 +287,45 @@ class Daemon:
             if cur
             else None
         )
-        early = (lambda: self._early_read(now)) if cur else None
-        return self._step(
-            Tick(status=st.status, pos=st.pos, play=view, new_play=new_play, has_next=has_next, early=early, **base)
+        tick = Tick(
+            status=st.status,
+            pos=st.pos,
+            play=view,
+            new_play=new_play,
+            last_key=self.last_key,
+            has_next=has_next,
+            **base,
         )
+        if early_due(self.wstate, tick, self.wcfg):
+            tick = replace(tick, early=self._early_read(now))
+        return self._step(tick)
+
+    def _player_ends(self, ended: list[Ended]) -> None:
+        """Keep the player's end reports for the plays they end. An entry that ends in an error
+        without ever having become a play could not be played at all: its pick joins the failed
+        set (once) and raises load_failed, so it is not loaded again."""
+        loaded = None
+        for e in ended:
+            if e.reason == "error" and e.url not in self.played_urls:
+                loaded = self.store.loaded() if loaded is None else loaded
+                if meta := loaded.get(e.url):
+                    if meta["key"] not in self.failed:
+                        self.failed.add(meta["key"])
+                        with self.lock:
+                            self.pending_failures.append(
+                                (meta["key"], f"the player could not play it ({e.detail or 'error'})")
+                            )
+                    continue
+            self.ends[e.url] = e
 
     def _step(self, tick: Tick) -> list[Wake]:
         self.wstate, wakes = step(self.wstate, tick, self.wcfg)
-        play_id = self.cur["id"] if self.cur else None
+        cur_id = self.cur["id"] if self.cur else None
         for w in wakes:
-            self.store.add_wake(tick.now, w.kind, w.text, w.notify, play_id)
-            self.echo(f"{'WAKE' if w.notify else 'note'} {w.kind} | {w.text}")
+            play_id = w.play_id if w.play_id is not None else cur_id
+            self.store.add_wake(tick.now, w.kind, w.text, w.notify, play_id, w.extra)
+            # the log line leaves out sensor text (w.extra): it is kept only for sensor_text_h
+            self.echo(f"{'WAKE' if w.notify else 'note'} {w.kind} | {w.text}{' [+ sensor text]' if w.extra else ''}")
         if any(w.notify for w in wakes):
             with self.wake_cond:
                 self.wake_cond.notify_all()
@@ -300,10 +337,16 @@ class Daemon:
         return Presence(bool(self.live["camera_ok"]), bool(self.live.get("present")), self.live.get("absent_since"))
 
     def _early_read(self, now: float) -> EarlyRead:
+        """The summary so far. A failure here becomes the read's text, so it cannot hold up the
+        other wakes of this tick, and the read is not retried every second."""
         assert self.cur is not None
-        self._save_progress()
-        s = self._summarize(self.store.play(self.cur["id"]) or {}, now, "playing")
-        return EarlyRead(summ.fmt_summary(s, self._describe), bool(s["face"] or s["kpm"] or s["cpm"]))
+        try:
+            self._save_progress(self.cur)
+            s = self._summarize(self.store.play(self.cur["id"]) or {}, now, "playing")
+            return EarlyRead(summ.fmt_summary(s, self._describe), bool(s["face"] or s["kpm"] or s["cpm"]))
+        except Exception as e:
+            self.log(f"early read: {type(e).__name__}: {e}")
+            return EarlyRead(f"no summary ({type(e).__name__}: {e})", False)
 
     # ------------------------------------------------------------ plays
 
@@ -322,45 +365,62 @@ class Daemon:
         )
 
     def _end_reason(self, cur: dict) -> tuple[str, str]:
-        if self.ended_by and self.ended_by[0] == cur["id"]:
-            return self.ended_by[1], "exact"
+        """The player's report first (a track that ended on its own before our skip landed ended
+        naturally); a skip it reports is refined with the command that caused it."""
+        mine = self.ended_by[1] if self.ended_by and self.ended_by[0] == cur["id"] else None
         if e := self.ends.pop(cur["url"], None):
+            if e.reason == "skip" and mine:
+                return mine, "exact"
             return PLAYER_ENDS[e.reason], self.player.end_reliability.get(e.reason, "heuristic")
+        if mine:
+            return mine, "exact"
         natural = bool(cur["length"]) and cur["length"] - cur["last_pos"] <= NATURAL_TAIL_S
         return ("natural" if natural else "skipped_via_player_controls"), "heuristic"
 
-    def _save_progress(self) -> None:
-        c = self.cur
-        if c:
-            self.store.update_play(c["id"], heard=c["heard"], last_pos=c["last_pos"], length=c["length"])
+    def _save_progress(self, c: dict) -> None:
+        self.store.update_play(c["id"], heard=c["heard"], last_pos=c["last_pos"], length=c["length"])
 
-    def _finish(self, cur: dict, now: float, ended: str, reliability: str) -> dict:
-        self._save_progress()
+    def _close(self, cur: dict, now: float) -> None:
+        """End a play: its end reason, then its summary, frozen into the play row."""
+        ended, reliability = self._end_reason(cur)
+        self._save_progress(cur)
         self.store.update_play(cur["id"], end=now, ended=ended, end_reliability=reliability)
-        s = self._summarize(self.store.play(cur["id"]) or {}, now, ended)
-        self.store.update_play(cur["id"], summary=s)
-        return s
+        self.last_summary = self._summarize(self.store.play(cur["id"]) or {}, now, ended)
+        self.store.update_play(cur["id"], summary=self.last_summary)
+        self.last_key = cur["key"]
+        if cur is self.cur:
+            self.cur, self.ended_by, self.pending_skip = None, None, None
 
-    def _new_play(self, st: PlayerState, now: float) -> NewPlay:
+    def _sync_play(self, st: PlayerState, now: float) -> NewPlay | None:
+        """Close the current play once the player has left it (another entry, or idle), and open a
+        play for a new current entry. On the first read after a start, a play left open by the
+        previous run continues if the player is still on it, and is closed otherwise."""
+        first, self.first_read = self.first_read, False
+        if first and (op := self.store.open_play()) is not None:
+            if st.current and op["key"] == st.title:  # the daemon restarted during this play: carry on with it
+                n = self.store.q("SELECT COUNT(*) AS n FROM buckets WHERE play_id = ?", (op["id"],))[0]["n"]
+                self.cur = {**op, "url": st.current, "buckets": n}
+                self._played(st.current)
+                self.log(f"resumed: {st.title}")
+                return NewPlay(resumed=True)
+            self._close({**op, "url": None, "buckets": 0}, now)
+        if self.cur and st.current != self.cur["url"]:
+            self._close(self.cur, now)
+        if self.cur is None and st.current and st.title:
+            return self._new_play(st, now, resumed=first)
+        return None
+
+    def _played(self, url: str) -> None:
+        self.played_urls[url] = None
+        if len(self.played_urls) > PLAYED_URLS:
+            del self.played_urls[next(iter(self.played_urls))]
+
+    def _new_play(self, st: PlayerState, now: float, resumed: bool) -> NewPlay:
         loaded = self.store.loaded()
         meta = loaded.get(st.current or "") or next(
             (v for v in reversed(loaded.values()) if v.get("key") == st.title), None
         )
-        prev = None
-        resumed = self.first_read
-        if self.cur:
-            prev = self._finish(self.cur, now, *self._end_reason(self.cur))
-        elif (op := self.store.open_play()) is not None:
-            if resumed and op["key"] == st.title:  # the daemon restarted during this play: carry on with it
-                self.cur = {
-                    **op,
-                    "url": st.current,
-                    "buckets": self.store.q("SELECT COUNT(*) AS n FROM buckets WHERE play_id = ?", (op["id"],))[0]["n"],
-                }
-                self.log(f"resumed: {st.title}")
-                return NewPlay(resumed=True)
-            self.cur = {**op, "url": None, "buckets": 0}
-            prev = self._finish(self.cur, now, *self._end_reason(self.cur))
+        prev, self.last_summary = self.last_summary, None
         title, _, artist = (st.title or "").partition(" — ")
         cur = {
             "key": st.title,
@@ -377,12 +437,13 @@ class Daemon:
         }
         cur["id"] = self.store.start_play(**cur)
         self.cur = {**cur, "url": st.current, "buckets": 0}
+        self._played(st.current or "")
         self.ended_by = None
         self.store.add_event(now, "play", {"key": cur["key"]}, cur["id"])
         # the agent's pick is consumed once it starts; left queued it would be loaded again after
-        # every later track
+        # every later track. A pick queued meanwhile stays.
         if (q := self.store.pick()) and Pick.from_dict(q).key == st.title:
-            self.store.set_pick(None)
+            self.store.clear_pick(q)
         if resumed:
             self.log(f"resumed: {st.title}")
             return NewPlay(resumed=True)
@@ -392,20 +453,19 @@ class Daemon:
         )
         if prev:
             text += f" || prev: {summ.fmt_summary(prev, self._describe)}"
-        for ctx in self.contexts.values():
-            text += f" || {ctx}"
-        return NewPlay(resumed=False, text=text)
+        extra = "".join(f" || {ctx}" for ctx in self.contexts.values())
+        return NewPlay(resumed=False, text=text, extra=extra)
 
     # ------------------------------------------------------------ one track ahead
 
-    def _keep_ahead(self, st: PlayerState, pick: Pick | None, now: float) -> None:
+    def _keep_ahead(self, st: PlayerState, pick_d: dict | None, pick: Pick | None, now: float) -> None:
         if self.resolving.is_set():
             return
         loaded = self.store.loaded()
         cur_key = self.cur["key"] if self.cur else None
         action = plan_ahead(st, pick, loaded, self.failed, cur_key, now, self.stale_s)
         if isinstance(action, Load | Reresolve):
-            self._start_load(action.pick)
+            self._start_load(action.pick, pick_d)
         elif isinstance(action, Adopt):
             old = loaded[action.url]
             self.store.set_loaded(action.url, {**action.pick.as_dict(), "key": action.pick.key}, old["loaded_at"])
@@ -414,20 +474,25 @@ class Daemon:
             exclude = {self.cur["video_id"]} if self.cur and self.cur.get("video_id") else set()
             fb = fallback(self.store.plays(), now, exclude, self.failed, fc["avoid_recent_h"], fc["hour_window"])
             if fb:
-                self._start_load(fb)
+                self._start_load(fb, pick_d)
             else:
                 self.fallback_retry_at = now + 30
 
-    def _start_load(self, pick: Pick) -> None:
+    def _start_load(self, pick: Pick, expect: dict | None) -> None:
         self.resolving.set()
-        threading.Thread(target=self._load, args=(pick,), name="load", daemon=True).start()
+        threading.Thread(target=self._load, args=(pick, expect), name="load", daemon=True).start()
 
-    def _load(self, pick: Pick) -> None:
+    def _load(self, pick: Pick, expect: dict | None) -> None:
+        """Resolve and load `pick`, planned while the agent's pick was `expect`. If the agent has
+        queued something else since, the result is obsolete: drop it, the next tick plans again.
+        The entry's metadata is published before the player can start it."""
         try:
             url = self.catalog.resolve(pick.video_id)
-            self.player.load_next(url, pick.key)
+            if self.store.pick() != expect:
+                return
             now = time.time()
             self.store.set_loaded(url, {**pick.as_dict(), "key": pick.key}, now)
+            self.player.load_next(url, pick.key)
             self.store.add_event(now, "loaded", {"key": pick.key, "tag": pick.tag})
             if self.analyzer and self.store.features(pick.video_id) is None:
                 self.pool.submit(self._analyze, pick.video_id, url)
@@ -484,7 +549,7 @@ class Daemon:
         self.store.add_bucket(round(now), round(dur, 1), play_id, playing, contributions)
         if self.cur:
             self.cur["buckets"] += 1
-            self._save_progress()
+            self._save_progress(self.cur)
 
     # ------------------------------------------------------------ commands (run on the tick thread)
 
@@ -499,19 +564,26 @@ class Daemon:
 
     def _apply(self, c: _Cmd, now: float) -> Any:
         name, cur = c.name, self.cur
-        pos = self.st.pos if self.st else None
+        # commands run before the tick reads the player: read it now for where the play is
+        st = self._live_state() if cur and name in ("like", "dislike", "say", "skip", "now") else self.st
+        on_cur = bool(cur and st and st.status != "stopped" and st.current == cur["url"])
+        pos = st.pos if on_cur and st else (cur["last_pos"] if cur else None)
         self.store.add_event(now, "cmd", {"cmd": name, **c.params, "track": cur and cur["key"]}, cur and cur["id"])
         if name in ("like", "dislike", "say"):
             text = c.params.get("text", "") if name == "say" else None
             if name != "say" and not cur:
                 raise ValueError("nothing playing")
             self.store.add_feedback(now, cur and cur["id"], name, text, pos)
+            fb = Feedback(name, text or "", bool(c.params.get("skip")), cur and cur["key"], pos, cur and cur["id"])
             with self.lock:
-                self.pending_feedback.append(Feedback(name, text or "", bool(c.params.get("skip"))))
+                self.pending_feedback.append(fb)
         if name in ("skip", "now") or (name == "dislike" and c.params.get("skip")):
-            if cur:
+            if cur and on_cur:
                 self.ended_by = (cur["id"], SKIP_ENDS[name])
-            self.player.skip()
+            if cur and on_cur and st and not st.ahead:  # nothing to skip to yet: hold it
+                self.pending_skip = cur["id"]
+            else:
+                self.player.skip()
         elif name == "pause":
             self.player.toggle_pause()
         elif name == "vol":
@@ -519,6 +591,14 @@ class Daemon:
         elif name == "mark":
             self.store.add_event(now, "mark", {"text": c.params["text"]})
         return {"ok": True, "track": cur and cur["key"]}
+
+    def _live_state(self) -> PlayerState | None:
+        """The player's state right now; the last tick's when it cannot be read (the tick that
+        follows reports the player as unavailable)."""
+        if self.player_ok:
+            with contextlib.suppress(Exception):
+                return self.player.state()
+        return self.st
 
     # ------------------------------------------------------------ API
 
@@ -539,16 +619,17 @@ class Daemon:
             "reward": self.api_reward,
             "ntest": self.api_ntest,
             "wait": self.api_wait,
+            "ack": self.api_ack,
             "notes": self.api_notes,
             "import": self.api_import,
         }
 
-    def _played(self) -> dict[str, str]:
+    def _played_at(self) -> dict[str, str]:
         since = time.time() - float(self.cfg["queue"]["played_marker_h"]) * 3600
         return {v: time.strftime("%H:%M", time.localtime(t)) for v, t in self.store.played_since(since).items()}
 
     def _hits(self, tracks: list[Track], chosen: int | None = None) -> list[dict]:
-        played = self._played()
+        played = self._played_at()
         return [
             {
                 "i": i,
@@ -562,18 +643,18 @@ class Daemon:
             for i, t in enumerate(tracks)
         ]
 
-    def _find(self, query: str, pick: int) -> tuple[Track, list[dict]]:
-        if is_video_id(query):
-            t = self.catalog.lookup(query)
-            if t is None:
-                raise LookupError(f"no song with videoId {query}")
-            return t, self._hits([t], 0)
+    def _find(self, query: str, pick: int) -> tuple[Track, list[dict], int, bool]:
+        """The track a query names, all hits, the chosen hit's index, and whether the query was a
+        videoId. An 11-character query is tried as a videoId first; when no song has that id (a
+        one-word query such as "Soundgarden"), it is searched like any other query."""
+        if is_video_id(query) and (t := self.catalog.lookup(query)) is not None:
+            return t, self._hits([t], 0), 0, True
         hits = self.catalog.search(query, 5)
         if not hits:
             raise LookupError(f"no songs found for {query!r}")
         if not 0 <= pick < len(hits):
             raise ValueError(f"pick {pick} out of range (0-{len(hits) - 1})")
-        return hits[pick], self._hits(hits, pick)
+        return hits[pick], self._hits(hits, pick), pick, False
 
     def api_search(self, query: str, limit: int = 5) -> dict:
         return {"hits": self._hits(self.catalog.search(query, limit))}
@@ -581,8 +662,8 @@ class Daemon:
     def api_queue(self, query: str, pick: int = 0, tag: str = "", why: str = "") -> dict:
         """Make a song the next track: an 11-character videoId is looked up and queued as is; a
         search query queues hit `pick`, only when the query names one of its artists."""
-        t, hits = self._find(query, pick)
-        if not is_video_id(query) and not artist_ok(query, t):
+        t, hits, _, by_id = self._find(query, pick)
+        if not by_id and not artist_ok(query, t):
             return {
                 "queued": None,
                 "hits": hits,
@@ -596,18 +677,15 @@ class Daemon:
         return {"queued": p.as_dict(), "hits": hits}
 
     def api_similar(self, query: str, pick: int = 0) -> dict:
-        t, hits = self._find(query, pick)
-        return {
-            "seed": hits[pick if not is_video_id(query) else 0],
-            "radio": self._hits(self.catalog.radio(t.video_id, 25)),
-        }
+        t, hits, i, _ = self._find(query, pick)
+        return {"seed": hits[i], "radio": self._hits(self.catalog.radio(t.video_id, 25))}
 
     def api_analyze(self, query: str, pick: int = 0) -> dict:
         if self.analyzer is None:
             raise ValueError("no analyzer configured or available")
-        t, hits = self._find(query, pick)
+        t, hits, i, _ = self._find(query, pick)
         f = self._analyze(t.video_id)
-        return {"track": hits[pick if not is_video_id(query) else 0], "features": f, "text": self._describe(f)}
+        return {"track": hits[i], "features": f, "text": self._describe(f)}
 
     def api_history(self, n: int = 10) -> dict:
         plays = self.store.plays(limit=n)
@@ -623,7 +701,32 @@ class Daemon:
         return self.command(kind, **({"text": text} if kind == "say" else {"skip": skip} if kind == "dislike" else {}))
 
     def api_skip(self, by: str = "listener") -> Any:
-        return self.command("skip" if by == "listener" else "now")
+        """The listener's skip moves on at once. The agent's (`now`) plays the agent's latest pick:
+        it waits for that pick to be loaded next, and does not skip when it fails to load."""
+        if by == "listener":
+            return self.command("skip")
+        if self._await_pick():
+            return {"ok": True, "track": self.cur and self.cur["key"], "skipped": False}
+        return self.command("now")
+
+    def _await_pick(self, timeout: float = NOW_WAIT_S) -> bool:
+        """Wait until the agent's pick is the entry ahead (False) or already playing (True)."""
+        deadline = time.monotonic() + timeout
+        p = None
+        while (q := self.store.pick()) is not None:
+            p = Pick.from_dict(q)
+            if p.key in self.failed:
+                raise LookupError(f"not skipping: {p.key} could not be loaded; queue something else")
+            if self.cur and self.cur["key"] == p.key:
+                return True
+            st, loaded = self.st, self.store.loaded()
+            if st and st.current and st.ahead and loaded.get(st.ahead[0], {}).get("key") == p.key:
+                return False
+            if time.monotonic() > deadline:
+                raise TimeoutError(f"not skipping: {p.key} is still loading after {timeout:.0f}s")
+            time.sleep(min(self.tick_s, 0.25))
+        # no pick (left): there was none, or it started meanwhile (an idle player starts it at once)
+        return p is not None and self.cur is not None and self.cur["key"] == p.key
 
     def api_status(self, n: int = 3) -> dict:
         st, cur = self.st, self.cur
@@ -637,6 +740,7 @@ class Daemon:
             "upcoming": [loaded.get(u, {}).get("key", "?") for u in st.ahead] if st else [],
             "pick": self.store.pick(),
             "play": cur and {k: v for k, v in cur.items() if k != "url"},
+            "last_key": self.last_key,
             "camera_ok": self.live.get("camera_ok"),
             "present": self.live.get("present"),
             "last_input_s_ago": round(time.time() - last_input) if last_input else None,
@@ -679,9 +783,13 @@ class Daemon:
 
     def api_wait(self, after: int | None = None, consumer: str | None = None, block_s: float = WAIT_MAX_S) -> dict:
         """Wakes after a cursor, blocking up to `block_s` (at most 290 s) for the first one. With
-        `consumer`, the cursor is kept in the store under that name (first use: start now)."""
+        `consumer`, the cursor is the one kept in the store under that name (first use: start now);
+        it moves only when the consumer acks the returned cursor, after it has the wakes."""
         if consumer:
             after = self.store.cursor(consumer)
+            if after is None:
+                after = self.store.last_wake_id()
+                self.store.set_cursor(consumer, after)
         if after is None:
             after = self.store.last_wake_id()
         deadline = time.monotonic() + max(0.0, min(float(block_s), WAIT_MAX_S))
@@ -691,10 +799,12 @@ class Daemon:
                 if left <= 0:
                     break
                 self.wake_cond.wait(left)
-        cursor = wakes[-1]["id"] if wakes else after
-        if consumer:
-            self.store.set_cursor(consumer, cursor)
-        return {"wakes": wakes, "cursor": cursor}
+        return {"wakes": wakes, "cursor": wakes[-1]["id"] if wakes else after}
+
+    def api_ack(self, consumer: str, cursor: int) -> dict:
+        """The consumer has the wakes up to `cursor`; its stored cursor only moves forward."""
+        self.store.set_cursor(consumer, int(cursor))
+        return {"cursor": self.store.cursor(consumer)}
 
     def api_notes(self) -> dict:
         p = Path(self.cfg["daemon"]["notes"])

@@ -7,6 +7,7 @@ TOML table: ``cls(config)``.
 from __future__ import annotations
 
 import threading
+import time
 from collections import defaultdict
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
@@ -69,18 +70,20 @@ def track_key(title: str, artist: str) -> str:
 @dataclass(frozen=True)
 class Candidate:
     """A wake a sensor wants to raise. Delivered only while music plays, at most once per gap_s per
-    kind; otherwise it is stored without notifying."""
+    kind; otherwise it is stored without notifying. `text` is kept with the wake; `detail` (for
+    example what was overheard) is delivered too but kept only for [retention] sensor_text_h."""
 
     kind: str
     text: str
     gap_s: float = 600.0
+    detail: str = ""
 
 
 @dataclass
 class Poll:
     live: dict[str, Any] = field(default_factory=dict)  # memory only
     candidates: list[Candidate] = field(default_factory=list)
-    context: str | None = None  # one line for the track wake
+    context: str | None = None  # one line for the track wake; kept like Candidate.detail
 
 
 class Bus:
@@ -104,21 +107,37 @@ class Bus:
 
 class TypingTap:
     """Characters typed, held in memory only until the typing sensor takes them (once a minute).
-    It keeps nothing until a consumer opens it, and it is bounded."""
+    It keeps nothing until a consumer opens it and nothing once it is closed again; whatever the
+    consumer does, characters older than max_age_s since the last take are dropped, and it holds
+    at most LIMIT characters."""
 
     LIMIT = 20000
 
     def __init__(self) -> None:
         self._chars: list[str] = []
         self._lock = threading.Lock()
+        self._since = time.monotonic()
+        self.max_age_s = 90.0
         self.active = False
 
-    def open(self) -> None:
-        self.active = True
+    def open(self, max_age_s: float = 90.0) -> None:
+        with self._lock:
+            self._chars, self._since, self.max_age_s, self.active = [], time.monotonic(), max_age_s, True
+
+    def close(self) -> None:
+        with self._lock:
+            self._chars, self.active = [], False
+
+    def _expire(self, now: float) -> None:
+        if now - self._since > self.max_age_s:
+            self._chars, self._since = [], now
 
     def put(self, ch: str) -> None:
         with self._lock:
-            if self.active and len(self._chars) < self.LIMIT:
+            if not self.active:
+                return
+            self._expire(time.monotonic())
+            if len(self._chars) < self.LIMIT:
                 self._chars.append(ch)
 
     def backspace(self) -> None:
@@ -128,7 +147,9 @@ class TypingTap:
 
     def take(self) -> str:
         with self._lock:
-            text, self._chars = "".join(self._chars), []
+            now = time.monotonic()
+            self._expire(now)
+            text, self._chars, self._since = "".join(self._chars), [], now
         return text
 
 

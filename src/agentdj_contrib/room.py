@@ -4,7 +4,9 @@ catch remarks about the music, not live state. Lyrics from the speakers can get 
 
 Raises `overheard` wakes for short lines about music (long run-on lines are a video or podcast
 narrating); the wake engine delivers them only while music plays, at most every 10 minutes.
-Transcript lines are kept in memory for two hours and never stored.
+Transcript lines are held in memory for two hours. What reaches the agent (the latest line in the
+track wake's context, the quoted lines of an overheard wake) is sensor text: delivered with the
+wake, and kept in the store only for [retention] sensor_text_h hours, never in the daemon's log.
 """
 
 from __future__ import annotations
@@ -95,14 +97,15 @@ class RoomSensor(BaseSensor):
             said, self.mentions = self.mentions, []
         cands = []
         if said:
-            text = "; ".join(
+            quotes = "; ".join(
                 f'{x["speaker"]} at {time.strftime("%H:%M", time.localtime(x["t"]))}: "{x["text"]}"' for x in said
             )
             cands.append(
                 Candidate(
                     "overheard",
-                    f"music talk in the room transcript (runs minutes behind; may be lyrics): {text}",
+                    "music talk in the room transcript (runs minutes behind; may be lyrics)",
                     gap_s=600,
+                    detail=quotes,
                 )
             )
         return Poll(candidates=cands, context=self.recent(now))

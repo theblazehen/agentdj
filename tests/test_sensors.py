@@ -101,7 +101,8 @@ def test_room_filters_long_lines_noise_and_old_lines():
     r.started = 1999.0
     r.add(lines, now=2010.0)
     p = r.poll(2010.0)
-    assert len(p.candidates) == 1 and '"skip this song please"' in p.candidates[0].text
+    assert len(p.candidates) == 1 and '"skip this song please"' in p.candidates[0].detail
+    assert "skip this" not in p.candidates[0].text  # the quote is sensor text, kept only briefly
     assert p.candidates[0].kind == "overheard" and p.candidates[0].gap_s == 600
     assert p.context.startswith("room (transcript runs 0 min behind): last 15 min 2 speech lines")
     r.add(lines, now=2010.0)
@@ -166,6 +167,8 @@ def test_gaze_ridge_and_screen_shares():
     assert r.model is not None and r.err < 60
     x, y = r.predict([1, 0, 0, 0, 0])
     assert abs(x - 1300) < 60 and abs(y - 500) < 60
+    full = Ridge(samples * 10)  # a full window of 600 samples
+    assert [full.add(s) for s in samples[:20]].count(True) == 2  # refits every 10 new samples
     mons = [
         {
             "name": "DP-1",

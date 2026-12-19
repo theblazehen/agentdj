@@ -2,7 +2,8 @@
 
 Reads tracks, features, events (buckets, wakes, commands, loads, marks), typed and gaze_calib.
 The source directory is only ever opened for reading. Bucket fields go through the same retention
-filter as live buckets, with the retention every known sensor plugin declares.
+filter as live buckets, with the retention every known sensor plugin declares; track summaries keep
+only the keys a summary has now, and typing values only when they pass the derived-only schema.
 """
 
 from __future__ import annotations
@@ -16,7 +17,8 @@ from pathlib import Path
 from typing import Any
 
 from agentdj.plugins import Retention, load_plugin, plugin_names, track_key
-from agentdj.store import TYPED_KEYS, Store
+from agentdj.store import TYPED_KEYS, Store, check_typed, check_typing_fold
+from agentdj.summary import SUMMARY_KEYS
 
 EVENT_KINDS = ("cmd", "loaded", "mark", "handoff")
 MATCH_SLACK_S = 15  # a bucket is stamped at its end; plays are matched with this much slack
@@ -37,6 +39,30 @@ def _lines(path: Path) -> Iterator[dict]:
                     yield json.loads(line)
                 except ValueError:
                     continue
+
+
+def _summary(t: Mapping[str, Any], dropped: Counter[str]) -> dict[str, Any]:
+    """A prototype track summary limited to the keys summaries have now; typing folds and typing
+    label shares that are not derived values only are dropped."""
+    out = {}
+    for k, v in t.items():
+        if k not in SUMMARY_KEYS:
+            dropped[f"summary.{k}"] += 1
+        elif v and k == "typing" and not _valid(check_typing_fold, v):
+            dropped["summary.typing"] += 1
+        elif v and k == "typed" and not _valid(check_typing_fold, {"labels": v}):
+            dropped["summary.typed"] += 1
+        else:
+            out[k] = v
+    return out
+
+
+def _valid(check: Callable[[Any], None], v: Any) -> bool:
+    try:
+        check(v)
+    except ValueError:
+        return False
+    return True
 
 
 def import_dir(
@@ -80,7 +106,7 @@ def import_dir(
                 tag=t.get("tag") or "",
                 why=t.get("why") or "",
             )
-            store.update_play(pid, summary=t)
+            store.update_play(pid, summary=_summary(t, dropped))
             by_key[key].append((t["start"], t.get("end") or t["start"], pid))
             for fb in t.get("feedback") or []:
                 kind, text = ("say", fb[5:].strip()) if fb.startswith("said:") else (fb, None)
@@ -136,8 +162,12 @@ def import_dir(
                     counts["events"] += 1
 
         for row in _lines(src / "typed.jsonl"):
-            store.add_typed({k: v for k, v in row.items() if k in TYPED_KEYS})
-            counts["typed"] += 1
+            row = {k: v for k, v in row.items() if k in TYPED_KEYS}
+            if _valid(check_typed, row):
+                store.add_typed(row)
+                counts["typed"] += 1
+            else:
+                dropped["typed_row"] += 1
 
         for row in _lines(src / "gaze_calib.jsonl"):
             store.add_calib("gaze", row["t"], {k: v for k, v in row.items() if k != "t"})

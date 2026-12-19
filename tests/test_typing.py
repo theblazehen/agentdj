@@ -3,6 +3,7 @@ minute, and the text itself never reaches the store (nor its WAL), a bucket or a
 
 import hashlib
 import struct
+import sys
 import time
 
 import numpy as np
@@ -13,6 +14,7 @@ from agentdj.sensors.input import CHARS, EV_FMT, EV_KEY, InputSensor
 from agentdj.sensors.typing import TypingSensor
 from agentdj.store import Store
 from agentdj.summary import typing_fold
+from tests.conftest import until
 
 SECRET = "Zyxwvut quokkas whisper PASSWORD hunter2 tonight"
 VOCAB = [
@@ -75,7 +77,7 @@ def setup(tmp_path):
     ctx = SensorContext(Bus(), TypingTap(), lambda kind, row: store.add_typed(row), store.calib, logs.append)
     typing = TypingSensor({}, model=FakeModel())
     typing.ctx = ctx
-    ctx.typing.open()  # what TypingSensor.start does, without its once-a-minute thread
+    ctx.typing.open()  # what TypingSensor.run does once the model is ready, without its minute loop
     inp = InputSensor({})
     inp.ctx = ctx
     yield store, ctx, inp, typing, logs, tmp_path
@@ -153,3 +155,32 @@ def test_per_play_fold(setup):
     assert len(fold["concepts"]) == 4 and sum(fold["labels"].values()) == 3
     no_model = typing_fold(store.typed_between(1900, 2300), None)
     assert no_model["topic"] and all(w in VOCAB for w in no_model["topic"])
+
+
+def test_tap_opens_only_while_the_typing_sensor_runs(monkeypatch):
+    tap = TypingTap()
+    ctx = SensorContext(Bus(), tap, lambda *a: None, lambda *a: [], lambda m: None)
+    monkeypatch.setitem(sys.modules, "model2vec", None)  # the [typing] extra is missing
+    broken = TypingSensor({})
+    broken.start(ctx)
+    broken._thread.join(5)
+    tap.put("x")
+    assert not tap.active and tap.take() == ""
+
+    working = TypingSensor({"minute_s": 60}, model=FakeModel())
+    working.start(ctx)
+    until(lambda: tap.active)
+    for ch in "my password is hunter2":
+        tap.put(ch)
+    working.stop()
+    working._thread.join(5)
+    assert not tap.active and tap.take() == ""  # stopping drops what the tap held
+
+
+def test_tap_drops_text_nobody_took_in_time():
+    tap = TypingTap()
+    tap.open(max_age_s=0.05)
+    for ch in "hunter2":
+        tap.put(ch)
+    time.sleep(0.1)
+    assert tap.take() == ""

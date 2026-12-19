@@ -2,12 +2,13 @@
 
 The daemon builds a Tick each second from the player, the current play, sensor polls and the
 commands it just applied; `step` returns the next state and the wakes to store and deliver.
-Thresholds come from the `[wakes]` config table.
+Thresholds come from the `[wakes]` config table. The one input that costs a query, the early
+read, is computed by the daemon only when `early_due` says so, and passed in.
 """
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from typing import Any
 
@@ -48,6 +49,8 @@ class Wake:
     kind: str
     text: str
     notify: bool = True
+    extra: str = ""  # sensor text appended on delivery; stored only for [retention] sensor_text_h
+    play_id: int | None = None  # the play it is about, when that is not the current one
 
 
 @dataclass(frozen=True)
@@ -72,6 +75,7 @@ class NewPlay:
 
     resumed: bool  # first play seen since the daemon started: nothing new for the agent
     text: str = ""  # the rendered track wake ("now: ... || prev: ...")
+    extra: str = ""  # sensor context lines (" || room ...")
 
 
 @dataclass(frozen=True)
@@ -83,9 +87,15 @@ class Presence:
 
 @dataclass(frozen=True)
 class Feedback:
+    """Feedback as the command ran: the track and position it was given on, which a skip in the
+    same command must not change."""
+
     kind: str  # like | dislike | say
     text: str = ""
     skip: bool = False
+    key: str | None = None
+    pos: float | None = None
+    play_id: int | None = None
 
 
 @dataclass(frozen=True)
@@ -97,12 +107,13 @@ class Tick:
     pos: float = 0.0
     play: PlayView | None = None
     new_play: NewPlay | None = None
+    last_key: str | None = None  # the play that ended last, for the stopped wake
     has_next: bool = False
     presence: Presence | None = None
     feedback: tuple[Feedback, ...] = ()
     load_failures: tuple[tuple[str, str], ...] = ()  # (track key, error)
     candidates: tuple[Candidate, ...] = ()
-    early: Callable[[], EarlyRead] | None = None  # called only when the early read fires
+    early: EarlyRead | None = None  # set by the daemon when early_due() holds
 
 
 @dataclass(frozen=True)
@@ -111,6 +122,19 @@ class WakeState:
     flags: frozenset[str] = frozenset()
     paused_since: float | None = None
     candidate_at: Mapping[str, float] = field(default_factory=dict)
+
+
+def early_due(state: WakeState, tick: Tick, cfg: WakeConfig) -> bool:
+    """Whether this tick fires the early read (once per play, a minute or a third of the track in,
+    once the play has a bucket; never for a play resumed after a daemon restart)."""
+    p = tick.play
+    if not tick.player_ok or p is None or tick.status != "playing" or not p.buckets:
+        return False
+    if tick.new_play is not None and tick.new_play.resumed:
+        return False
+    if p.id == state.play_id and EARLY in state.flags:
+        return False
+    return tick.pos >= min(cfg.early_s, p.length / 3 or cfg.early_s)
 
 
 def step(state: WakeState, tick: Tick, cfg: WakeConfig) -> tuple[WakeState, list[Wake]]:
@@ -128,13 +152,13 @@ def step(state: WakeState, tick: Tick, cfg: WakeConfig) -> tuple[WakeState, list
     for k, err in tick.load_failures:
         out.append(Wake("load_failed", f"couldn't load {k}: {err}. Queue something else."))
 
-    where = f"{p.key} at {mmss(tick.pos)}" if p else "nothing playing"
     for f in tick.feedback:
+        where = f"{f.key} at {mmss(f.pos)}" if f.key else "nothing playing"
         if f.kind == "say":
-            out.append(Wake("feedback", f'you said: "{f.text}" (during {where})'))
-        elif f.kind in ("like", "dislike") and p:
+            out.append(Wake("feedback", f'you said: "{f.text}" (during {where})', play_id=f.play_id))
+        elif f.kind in ("like", "dislike") and f.key:
             how = "dislike + skip" if f.kind == "dislike" and f.skip else f.kind
-            out.append(Wake("feedback", f"you: {how} on {p.key} at {mmss(tick.pos)}"))
+            out.append(Wake("feedback", f"you: {how} on {where}", play_id=f.play_id))
 
     if not tick.player_ok:
         once(NO_PLAYER, NO_PLAYER, f"player unavailable: {tick.player_error}")
@@ -144,12 +168,13 @@ def step(state: WakeState, tick: Tick, cfg: WakeConfig) -> tuple[WakeState, list
     playing = tick.status == "playing"
     for c in tick.candidates:
         gap = cfg.candidate_gap_s.get(c.kind, c.gap_s)
-        if playing and now - candidate_at.get(c.kind, float("-inf")) > gap:
+        notify = playing and now - candidate_at.get(c.kind, float("-inf")) > gap
+        if notify:
             candidate_at[c.kind] = now
-            out.append(Wake(c.kind, c.text))
-        else:  # paused music: nothing to react to
-            out.append(Wake(c.kind, c.text, notify=False))
+        # paused music: nothing to react to, only noted
+        out.append(Wake(c.kind, c.text, notify, extra=f": {c.detail}" if c.detail else ""))
 
+    early = tick.early if tick.early is not None and early_due(state, tick, cfg) else None
     play_id = p.id if p else None
     if play_id != state.play_id:
         flags = {f for f in flags if not f.startswith("track:")}
@@ -158,27 +183,25 @@ def step(state: WakeState, tick: Tick, cfg: WakeConfig) -> tuple[WakeState, list
         if tick.new_play.resumed:
             flags.add(EARLY)  # resumed mid-track: no early read
         else:
-            out.append(Wake("track", tick.new_play.text))
+            out.append(Wake("track", tick.new_play.text, extra=tick.new_play.extra))
 
-    if p is None:
-        if tick.status == "stopped" and not tick.has_next:
-            once(STOPPED, STOPPED, "nothing playing and nothing queued.")
+    if tick.status == "stopped":
+        if not tick.has_next:
+            last = p.key if p else tick.last_key
+            text = f"playback stopped after {last}; nothing queued." if last else "nothing playing and nothing queued."
+            once(STOPPED, STOPPED, text)
     elif playing:
         paused_since = None
         flags -= {STOPPED, PAUSED}
-        early_at = min(cfg.early_s, p.length / 3 or cfg.early_s)
-        if tick.pos >= early_at and p.buckets and EARLY not in flags and tick.early:
-            flags.add(EARLY)
-            read = tick.early()
-            notify = p.tag.startswith(cfg.early_tags) and read.at_desk
-            out.append(Wake("early", f"{mmss(tick.pos)} into the track: {read.text}", notify=notify))
-        left = p.length - tick.pos if p.length else None
-        if left is not None and left < cfg.queue_empty_s and not tick.has_next:
-            once(QUEUE_EMPTY, "queue_empty", f"{mmss(left)} left of {p.key} and nothing queued!")
-    elif tick.status == "stopped":
-        if not tick.has_next:
-            once(STOPPED, STOPPED, f"playback stopped after {p.key}; nothing queued.")
-    else:
+        if p:
+            if early:
+                flags.add(EARLY)
+                notify = p.tag.startswith(cfg.early_tags) and early.at_desk
+                out.append(Wake("early", f"{mmss(tick.pos)} into the track: {early.text}", notify=notify))
+            left = p.length - tick.pos if p.length else None
+            if left is not None and left < cfg.queue_empty_s and not tick.has_next:
+                once(QUEUE_EMPTY, "queue_empty", f"{mmss(left)} left of {p.key} and nothing queued!")
+    elif p:  # paused
         paused_since = now if paused_since is None else paused_since
         if now - paused_since > cfg.paused_s:
             once(PAUSED, "paused", f"paused for {mmss(now - paused_since)}, {mmss(p.heard)} into {p.key}.")

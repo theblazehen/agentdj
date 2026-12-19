@@ -11,6 +11,7 @@ import json
 import os
 import socket
 import socketserver
+import stat
 import threading
 from collections.abc import Callable
 from typing import Any
@@ -54,8 +55,10 @@ class ApiServer:
     def __init__(self, path: str, methods: dict[str, Callable[..., Any]]) -> None:
         self.path = path
         os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
-        if os.path.exists(path):
-            if _alive(path):
+        if os.path.lexists(path):
+            if not stat.S_ISSOCK(os.lstat(path).st_mode):
+                raise ApiError(f"{path} exists and is not a socket; refusing to replace it")
+            if not _stale(path):
                 raise ApiError(f"another agentdj daemon is listening on {path}")
             os.unlink(path)
         old = os.umask(0o177)
@@ -76,13 +79,15 @@ class ApiServer:
             os.unlink(self.path)
 
 
-def _alive(path: str) -> bool:
+def _stale(path: str) -> bool:
+    """True when nothing listens on the socket at `path` (connection refused); False when
+    something does. Any other error is raised, leaving the path alone."""
     s = socket.socket(socket.AF_UNIX)
     try:
         s.connect(path)
-        return True
-    except OSError:
         return False
+    except ConnectionRefusedError:
+        return True
     finally:
         s.close()
 

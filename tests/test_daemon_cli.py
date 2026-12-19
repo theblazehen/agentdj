@@ -1,11 +1,16 @@
 """The CLI against an in-process daemon with a fake player, catalog and sensors."""
 
 import sys
+import threading
 import time
 
+import pytest
+
 from agentdj import cli
+from agentdj.api import ApiError, ApiServer
 from agentdj.daemon import Daemon
 from agentdj.learners.bandit import BanditLearner
+from agentdj.plugins import Track
 from agentdj.store import Store
 from tests.conftest import TRACKS, FakeCatalog, FakePlayer, FakeSensor, until
 
@@ -274,3 +279,169 @@ def test_analyze_runs_a_subprocess_and_caches(make_daemon, capsys):
     run(d, capsys, "queue", "voodoo prodigy")  # loading a track analyses it in the background
     until(lambda: d.store.features("aaaaaaaaaa1"))
     assert an.calls == ["ddddddddd-4", "aaaaaaaaaa1"]
+
+
+def wakes(d, kind):
+    return [r["text"] for r in d.store.q("SELECT text FROM wakes WHERE kind = ? ORDER BY id", (kind,))]
+
+
+def test_dislike_skip_wake_names_the_disliked_track(make_daemon, capsys):
+    player = FakePlayer()
+    d = make_daemon(player=player)
+    run(d, capsys, "queue", "voodoo prodigy")
+    until(lambda: d.cur)
+    run(d, capsys, "queue", "opus prydz")
+    until(lambda: player.state().ahead)
+    voodoo = d.cur["id"]
+    player.pos = 75
+    run(d, capsys, "dislike", "--skip")
+    until(lambda: wakes(d, "feedback"))
+    (row,) = d.store.q("SELECT text, play_id FROM wakes WHERE kind = 'feedback'")
+    assert row["text"] == "you: dislike + skip on Voodoo People — The Prodigy at 1:15" and row["play_id"] == voodoo
+    until(lambda: d.store.plays())
+    assert d.store.plays()[0]["ended"] == "dislike_skip"
+
+
+def test_natural_end_with_nothing_ahead_closes_the_play(make_daemon, capsys):
+    player = FakePlayer()
+    d = make_daemon(player=player)
+    run(d, capsys, "queue", "voodoo prodigy")
+    until(lambda: d.cur)
+    d.ended_by = (d.cur["id"], "agent_skip")  # a skip that landed after the track had ended on its own
+    player.finish()
+    until(lambda: d.cur is None)
+    (p,) = d.store.plays()
+    assert p["ended"] == "natural" and p["end_reliability"] == "exact"
+    until(lambda: wakes(d, "stopped")[-1:] == ["playback stopped after Voodoo People — The Prodigy; nothing queued."])
+    d.bucket(time.time())
+    assert d.store.last_bucket()["play_id"] is None  # idle time belongs to no play
+    assert cli.main(["--socket", d.cfg["daemon"]["socket"], "like"]) == 1  # nothing playing
+    assert "stopped after Voodoo People" in run(d, capsys, "status")[1]
+
+
+def test_entry_the_player_cannot_play_fails_once(make_daemon, capsys):
+    player, catalog = FakePlayer(), FakeCatalog(TRACKS)
+    player.unplayable.add("fake://ccccccccc_3")
+    d = make_daemon(player=player, catalog=catalog)
+    run(d, capsys, "queue", "teardrop massive")
+    until(lambda: wakes(d, "load_failed"))
+    time.sleep(0.3)
+    assert wakes(d, "load_failed") == [
+        "couldn't load Teardrop — Massive Attack: the player could not play it (error). Queue something else."
+    ]
+    assert catalog.resolved.count("ccccccccc_3") == 1 and "Teardrop — Massive Attack" in d.failed
+    assert d.store.q("SELECT COUNT(*) AS n FROM plays")[0]["n"] == 0
+
+
+def test_stale_entry_that_fails_to_resolve_is_replaced_not_retried(make_daemon, capsys):
+    player, catalog = FakePlayer(), FakeCatalog(TRACKS)
+    d = make_daemon(player=player, catalog=catalog)
+    run(d, capsys, "queue", "voodoo prodigy")
+    until(lambda: d.cur)
+    run(d, capsys, "queue", "teardrop massive")
+    until(lambda: player.state().ahead == ("fake://ccccccccc_3",))
+    catalog.bad.add("ccccccccc_3")
+    meta = {k: v for k, v in d.store.loaded()["fake://ccccccccc_3"].items() if k != "loaded_at"}
+    d.store.set_loaded("fake://ccccccccc_3", meta, time.time() - 5 * 3600)
+    until(lambda: wakes(d, "load_failed"))
+    time.sleep(0.3)
+    assert len(wakes(d, "load_failed")) == 1 and catalog.resolved.count("ccccccccc_3") == 2
+    run(d, capsys, "queue", "opus prydz")
+    until(lambda: player.state().ahead == ("fake://ddddddddd-4",))
+
+
+class GatedCatalog(FakeCatalog):
+    """Resolving Opus waits for the test to open the gate."""
+
+    def __init__(self, tracks):
+        super().__init__(tracks)
+        self.gate = threading.Event()
+
+    def resolve(self, video_id):
+        if video_id == "ddddddddd-4":
+            self.gate.wait(5)
+        return super().resolve(video_id)
+
+
+def test_now_plays_the_latest_pick_once_it_has_loaded(make_daemon, capsys):
+    player, catalog = FakePlayer(), GatedCatalog(TRACKS)
+    d = make_daemon(player=player, catalog=catalog)
+    run(d, capsys, "queue", "voodoo prodigy")
+    until(lambda: d.cur)
+    run(d, capsys, "queue", "teardrop massive")
+    until(lambda: player.state().ahead == ("fake://ccccccccc_3",))
+    run(d, capsys, "queue", "opus prydz")  # still resolving when `now` comes
+    done = threading.Thread(target=d.api_skip, args=("agent",))
+    done.start()
+    time.sleep(0.3)
+    assert d.cur["key"] == "Voodoo People — The Prodigy"
+    catalog.gate.set()
+    done.join(10)
+    until(lambda: d.cur and d.cur["key"] == "Opus — Eric Prydz")
+    catalog.bad.add("aaaaaaaaaa1")
+    run(d, capsys, "queue", "voodoo prodigy")
+    until(lambda: "Voodoo People — The Prodigy" in d.failed)
+    with pytest.raises(LookupError, match="could not be loaded"):
+        d.api_skip("agent")
+    assert d.cur["key"] == "Opus — Eric Prydz"
+
+
+def test_cli_wait_cursor_moves_only_once_the_wakes_are_printed(make_daemon, capsys):
+    d = make_daemon()
+    until(lambda: wakes(d, "stopped"))
+    run(d, capsys, "wait", "--timeout", "0")
+    d.store.add_wake(time.time(), "x", "hello", True)
+    first = d.api_wait(consumer="cli", block_s=0)  # a consumer that died before printing
+    assert [w["text"] for w in first["wakes"]] == ["hello"]
+    assert "WAKE x | hello" in run(d, capsys, "wait", "--timeout", "1")[1]
+    assert "no wake" in run(d, capsys, "wait", "--timeout", "0")[1]
+    d.api_ack("cli", 0)
+    assert d.store.cursor("cli") == first["cursor"]  # never moves back
+
+
+def test_eleven_letter_word_is_searched_when_no_song_has_that_id(make_daemon, capsys):
+    catalog = FakeCatalog([*TRACKS, Track("eeeeeeeeee5", "Soundgarden", ("Soundgarden",), 300.0)])
+    d = make_daemon(catalog=catalog)
+    code, out = run(d, capsys, "queue", "Soundgarden")
+    assert code == 0 and "queued next: Soundgarden — Soundgarden" in out
+
+
+def test_daemon_never_replaces_a_file_at_its_socket_path(short_dir):
+    p = short_dir / "api.sock"
+    p.write_text("precious")
+    with pytest.raises(ApiError, match="not a socket"):
+        ApiServer(str(p), {})
+    assert p.read_text() == "precious"
+
+
+def test_skip_with_nothing_ahead_is_held_until_an_entry_loads(make_daemon, capsys):
+    player, catalog = FakePlayer(), GatedCatalog(TRACKS)
+    d = make_daemon(player=player, catalog=catalog)
+    run(d, capsys, "queue", "voodoo prodigy")
+    until(lambda: d.cur)
+    voodoo = d.cur["id"]
+    run(d, capsys, "queue", "opus prydz")  # still resolving: nothing ahead yet
+    run(d, capsys, "skip")
+    time.sleep(0.2)
+    assert d.cur["id"] == voodoo and d.pending_skip == voodoo  # the player would ignore it now
+    catalog.gate.set()
+    until(lambda: d.cur and d.cur["key"] == "Opus — Eric Prydz")
+    assert d.store.plays()[0]["ended"] == "user_skip" and d.pending_skip is None
+
+
+def test_held_skip_is_dropped_when_the_track_ends_first(make_daemon, capsys):
+    player, catalog = FakePlayer(), GatedCatalog(TRACKS)
+    d = make_daemon(player=player, catalog=catalog)
+    run(d, capsys, "queue", "voodoo prodigy")
+    until(lambda: d.cur)
+    run(d, capsys, "queue", "opus prydz")
+    run(d, capsys, "skip")
+    until(lambda: d.pending_skip is not None)
+    player.finish()
+    until(lambda: d.cur is None)
+    assert d.pending_skip is None
+    catalog.gate.set()
+    until(lambda: d.cur and d.cur["key"] == "Opus — Eric Prydz")
+    time.sleep(0.2)
+    assert d.cur["key"] == "Opus — Eric Prydz" and player.state().title == "Opus — Eric Prydz"  # not skipped
+    assert d.store.plays()[0]["ended"] == "natural"

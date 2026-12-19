@@ -13,6 +13,7 @@ import wave
 import pytest
 
 from agentdj.players.mpv import MpvError, MpvPlayer
+from agentdj.plugins import Ended
 from tests.conftest import until
 
 
@@ -28,6 +29,7 @@ class FakeMpv:
         self.volume = 70
         self.next_id = 1
         self.events: list[dict] = []
+        self.fail_urls: set[str] = set()  # loading these ends in an error at once
         self.log: list = []
         self.srv = socket.socket(socket.AF_UNIX)
         self.srv.bind(path)
@@ -66,6 +68,10 @@ class FakeMpv:
                 {"filename": cmd["url"], "id": self.next_id, "title": cmd["options"]["force-media-title"]}
             )
             self.next_id += 1
+            if cmd["url"] in self.fail_urls:  # reported before anyone has listed the new entry
+                error = {"event": "end-file", "reason": "error", "file_error": "unrecognized file format"}
+                self.events.append({**error, "playlist_entry_id": self.next_id - 1})
+                return None
             if self.idle and was_empty and self.append_play_starts:
                 self.cur = len(self.playlist) - 1
             return None
@@ -250,3 +256,10 @@ def test_real_mpv(short_dir, tmp_path):
     finally:
         proc.kill()
         proc.wait(5)
+
+
+def test_load_error_before_the_entry_is_listed_is_still_reported(fake):
+    fake.fail_urls.add("bad://x")
+    p = player(fake.path)
+    p.load_next("bad://x", "T — A")
+    assert Ended("bad://x", "error", "unrecognized file format") in p.take_ended()

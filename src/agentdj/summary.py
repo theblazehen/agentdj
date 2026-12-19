@@ -60,21 +60,21 @@ def _jx(k: str) -> str:
     return f"json_extract(data, '$.\"{k}\"')"
 
 
+NUMERIC = "j.type IN ('integer', 'real')"  # json_each yields one null row for a null field
+
+
 def _shares(store: Store, play_id: int, field: str, n: int, mean: bool = False) -> dict[str, float]:
     """Time or count shares of a dict-valued field: summed over buckets and normalised by the total
     (mean=False), or averaged over the buckets that have it (mean=True)."""
+    each = f"FROM buckets b, json_each(b.data, '$.\"{field}\"') j WHERE b.play_id = ? AND {NUMERIC}"
     rows = store.q(
-        f"SELECT j.key AS k, SUM(j.value) AS v, COUNT(DISTINCT b.id) AS nb FROM buckets b, "
-        f"json_each(b.data, '$.\"{field}\"') j WHERE b.play_id = ? GROUP BY j.key ORDER BY v DESC",
+        f"SELECT j.key AS k, SUM(j.value) AS v {each} GROUP BY j.key ORDER BY v DESC",
         (play_id,),
     )
     if not rows:
         return {}
     if mean:
-        nb = store.q(
-            f"SELECT COUNT(DISTINCT b.id) AS n FROM buckets b, json_each(b.data, '$.\"{field}\"') j WHERE b.play_id = ?",
-            (play_id,),
-        )[0]["n"]
+        nb = store.q(f"SELECT COUNT(DISTINCT b.id) AS n {each}", (play_id,))[0]["n"]
         return {x["k"]: r(x["v"] / nb) for x in rows[:n]}
     total = sum(x["v"] for x in rows) or 1
     return {x["k"]: r(x["v"] / total) for x in rows[:n]}
@@ -176,7 +176,7 @@ def summarize(
         x["k"]: r(x["v"])
         for x in store.q(
             "SELECT j.key AS k, AVG(j.value) AS v FROM buckets b, json_each(b.data, '$.emotion') j "
-            "WHERE b.play_id = ? GROUP BY j.key",
+            f"WHERE b.play_id = ? AND {NUMERIC} GROUP BY j.key",
             (pid,),
         )
     }
@@ -233,6 +233,18 @@ def summarize(
     s["typing"] = typing_fold(store.typed_between(play["start"], end + 30), decode)
     s["posture"] = posture(store, s, end)
     return s
+
+
+# every key summarize() returns; imported summaries keep only these
+SUMMARY_KEYS = frozenset(
+    (
+        *("title", "artist", "videoId", "length", "start", "end", "heard", "heard_frac", "ended", "feedback"),
+        *("queued", "tag", "why", "kpm", "cpm", "spm", "idle_frac", "win", "titles", "blinks_pm", "bob_max"),
+        *("sync_frac", "tempo", "hr", "pauses_pm", "phone_apps", "emotion", "bksp_frac", "mouse_ppm", "typed"),
+        *("gaze_mon", "gaze_win", "music", "end_reliability", "typing", "posture"),
+        *MEANS,
+    )
+)
 
 
 def fmt_posture(p: Mapping[str, int] | None) -> str:

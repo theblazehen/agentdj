@@ -3,6 +3,7 @@ import json
 import pytest
 
 from agentdj.store import Store
+from agentdj.summary import fmt_summary, summarize
 
 
 @pytest.fixture
@@ -66,10 +67,21 @@ def test_retention_survives_reopen(tmp_path):
 def test_typed_table_refuses_text(store):
     with pytest.raises(ValueError, match="non-derived"):
         store.add_typed({"t": 1, "words": 5, "text": "secret words typed here"})
-    with pytest.raises(ValueError):
-        store.add_typed({"t": 1, "words": 5, "stats": {"sample": "secret words"}})
-    with pytest.raises(ValueError):
-        store.add_typed({"t": 1, "words": 5, "topic": ["secret words typed"]})
+    refused = [
+        {"stats": {"sample": "secret words"}},
+        {"stats": {"chars": "secret words"}},
+        {"topic": ["secret words typed"]},
+        {"topic": ["secret\nwords"]},
+        {"label": "my password is hunter2"},
+        {"concepts": {"music": "my password is hunter2"}},
+        {"concepts": {"my password is hunter2": 0.1}},
+        {"scores": {"chat": "secret"}},
+        {"emb": ["secret"]},
+    ]
+    for extra in refused:
+        with pytest.raises(ValueError):
+            store.add_typed({"t": 1, "words": 5, **extra})
+    assert store.q("SELECT COUNT(*) AS n FROM typed")[0]["n"] == 0
     cols = {r["name"] for r in store.q("PRAGMA table_info(typed)")}
     assert "text" not in cols
 
@@ -119,8 +131,8 @@ def test_loaded_keeps_last_30(store):
 def test_pick_slot(store):
     store.set_pick({"videoId": "x", "title": "t", "artist": "a"})
     assert store.pick()["title"] == "t"
-    store.set_pick(None)
-    assert store.pick() is None
+    assert not store.clear_pick({"videoId": "y", "title": "u", "artist": "b"})  # a newer pick stays
+    assert store.clear_pick(store.pick()) and store.pick() is None
 
 
 def test_features_cache(store):
@@ -131,3 +143,49 @@ def test_features_cache(store):
     assert store.features("v3") is None
     assert list(store.all_features()) == ["v1"]
     assert json.loads(store.q("SELECT data FROM features WHERE video_id='v1'")[0]["data"]) == {"bpm": 120}
+
+
+def test_a_sensor_writes_only_the_fields_it_declares_now(tmp_path):
+    s = Store(tmp_path / "r.db", aggregated_days=1, log=lambda m: None)
+    s.declare("a", {"x": "raw", "y": "raw"})
+    s.close()
+    s = Store(tmp_path / "r.db", aggregated_days=1, log=lambda m: None)
+    s.declare("a", {"y": "raw"})
+    assert s.bucket(s.add_bucket(1.0, 10, None, True, {"a": {"x": 1, "y": 2}}))["data"] == {"y": 2}
+    s.close()
+
+
+def test_retention_only_tightens(tmp_path):
+    s = Store(tmp_path / "r.db", aggregated_days=1, log=lambda m: None)
+    s.declare("a", {"x": "aggregated"})
+    old = s.add_bucket(1.0, 10, None, True, {"a": {"x": 1}})
+    s.close()
+    s = Store(tmp_path / "r.db", aggregated_days=1, log=lambda m: None)
+    s.declare("a", {"x": "discarded"})
+    assert s.bucket(s.add_bucket(2.0, 10, None, True, {"a": {"x": 2}}))["data"] == {}
+    s.prune(now=10 * 86400)
+    assert s.bucket(old)["data"] == {}  # written as aggregated: still pruned
+    s.declare("a", {"x": "raw"})
+    assert s.retention("x") == "discarded"
+    s.close()
+
+
+def test_sensor_text_in_wakes_is_delivered_then_removed(tmp_path):
+    s = Store(tmp_path / "w.db", sensor_text_h=1)
+    s.add_wake(1000.0, "overheard", "music talk", True, extra=': A: "skip this"')
+    assert s.wakes_after(0)[0]["text"] == 'music talk: A: "skip this"'
+    s.prune(now=1000 + 3601)
+    assert s.wakes_after(0)[0]["text"] == "music talk"
+    s.close()
+
+
+def test_summary_skips_null_dict_fields(store):
+    store.declare("face", {"emotion": "raw", "face": "raw", "win": "raw"})
+    pid = store.start_play(key="T — A", title="T", artist="A", length=100, start=0.0)
+    store.add_bucket(10.0, 10, pid, True, {"face": {"emotion": None, "face": 1.0, "win": None}})
+    s = summarize(store, store.play(pid), 20.0, "natural")
+    assert s["emotion"] is None and s["win"] == {}
+    store.add_bucket(20.0, 10, pid, True, {"face": {"emotion": {"happy": 0.5}, "win": {"term": 10}}})
+    s = summarize(store, store.play(pid), 30.0, "natural")
+    assert s["emotion"] == {"happy": 0.5} and s["win"] == {"term": 1.0}
+    assert fmt_summary({**s, "valence": 0.1}).count("(happy 0.5)") == 1

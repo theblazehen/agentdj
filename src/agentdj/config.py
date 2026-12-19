@@ -41,7 +41,8 @@ DEFAULTS: dict[str, Any] = {
         "tick_s": 1.0,
         "bucket_s": 10.0,
     },
-    "retention": {"aggregated_days": 2.0},
+    # sensor_text_h: how long sensor text in wakes (room transcript lines, overheard quotes) is kept
+    "retention": {"aggregated_days": 2.0, "sensor_text_h": 6.0},
     "sensors": {"enabled": ["input", "window"]},
     "player": {
         "use": "mpv",

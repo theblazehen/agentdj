@@ -32,6 +32,7 @@ class FakePlayer:
         self.volume = 70
         self.ended: list[Ended] = []
         self.fail = False
+        self.unplayable: set[str] = set()  # entries that end in an error as soon as they start
 
     def start(self) -> None:
         if self.fail:
@@ -59,6 +60,8 @@ class FakePlayer:
         self.entries.append((url, title))
         if idle:
             self.cur, self.pos = len(self.entries) - 1, 0.0
+            if url in self.unplayable:
+                self._advance("error")
 
     def take_ended(self) -> list[Ended]:
         out, self.ended = self.ended, []

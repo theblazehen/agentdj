@@ -53,8 +53,15 @@ class YTMusicCatalog:
         return [to_track(t) for t in tracks[1:] if t.get("videoId")]
 
     def lookup(self, video_id: str) -> Track | None:
-        tracks = self.yt.get_watch_playlist(video_id, limit=1).get("tracks") or []
-        return to_track(tracks[0]) if tracks else None
+        """The song with this videoId; None when there is none (the server rejects the id, or
+        answers with some other song)."""
+        from ytmusicapi.exceptions import YTMusicServerError
+
+        try:
+            tracks = self.yt.get_watch_playlist(video_id, limit=1).get("tracks") or []
+        except YTMusicServerError:
+            return None
+        return to_track(tracks[0]) if tracks and tracks[0].get("videoId") == video_id else None
 
     def lyrics_words(self, video_id: str) -> int | None:
         browse = self.yt.get_watch_playlist(video_id, limit=1).get("lyrics")

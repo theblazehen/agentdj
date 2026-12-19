@@ -4,6 +4,7 @@ import json
 import os
 import queue
 import threading
+import time
 
 import pytest
 
@@ -181,3 +182,40 @@ def test_resources(session, tmp_path):
     c = s.request("resources/read", {"uri": "agentdj://plays/recent"})["result"]["contents"][0]
     assert c["text"] == "no plays yet"
     assert s.request("resources/read", {"uri": "agentdj://nope"})["error"]["code"] == -32002
+
+
+def test_cancelled_wait_leaves_its_wakes_for_the_next_call(session):
+    d, s = session()
+    s.start()
+    until(lambda: d.store.q("SELECT 1 FROM wakes WHERE kind = 'stopped'"))
+    until(lambda: "nothing yet" in s.tool("wait", timeout_s=0.2)["text"])
+    s.rid += 1
+    rid = s.rid
+    s.send({"jsonrpc": "2.0", "id": rid, "method": "tools/call", "params": {"name": "wait", "arguments": {}}})
+    time.sleep(0.2)
+    s.send({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": rid}})
+    s.tool("feedback", kind="say", text="hello")
+    t0 = time.monotonic()
+    assert 'WAKE feedback | you said: "hello"' in s.tool("wait", timeout_s=10)["text"]
+    assert time.monotonic() - t0 < 8
+    with pytest.raises(queue.Empty):
+        s.next(lambda m: m.get("id") == rid, timeout=0.5)  # no reply to a cancelled request
+
+
+def test_overlapping_waits_share_one_deadline(session):
+    d, s = session()
+    until(lambda: d.store.q("SELECT 1 FROM wakes WHERE kind = 'stopped'"))
+    s.server.wait_cursor = d.store.last_wake_id()
+    took: list[float] = []
+
+    def wait() -> None:
+        t0 = time.monotonic()
+        assert "nothing yet" in s.server._wait({"timeout_s": 1}, threading.Event())
+        took.append(time.monotonic() - t0)
+
+    threads = [threading.Thread(target=wait) for _ in range(2)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(10)
+    assert len(took) == 2 and max(took) < 1.8

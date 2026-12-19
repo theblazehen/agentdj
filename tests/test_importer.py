@@ -1,11 +1,12 @@
 import hashlib
 import shutil
 import stat
+from collections import Counter
 from pathlib import Path
 
 import pytest
 
-from agentdj.importer import import_dir
+from agentdj.importer import _summary, import_dir
 from agentdj.learners.bandit import BanditLearner
 from agentdj.store import Store
 from agentdj.summary import fmt_summary, summarize
@@ -91,3 +92,11 @@ def test_import_then_prune_keeps_play_summaries(src, store):
 def test_import_needs_a_prototype_dir(tmp_path, store):
     with pytest.raises(ValueError, match=r"no tracks\.jsonl"):
         import_dir(store, tmp_path, log=lambda m: None)
+
+
+def test_imported_summaries_keep_derived_values_only():
+    dropped: Counter[str] = Counter()
+    leaky = {"minutes": 1, "words": 4, "topic": ["my password is hunter2"], "concepts": {}, "labels": {}}
+    row = {"title": "T", "debug_dump": "raw text", "typing": leaky, "typed": {"chat": 1.0}}
+    assert _summary(row, dropped) == {"title": "T", "typed": {"chat": 1.0}}
+    assert dropped == {"summary.debug_dump": 1, "summary.typing": 1}

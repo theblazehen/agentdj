@@ -47,6 +47,18 @@ def test_stale_stream_url_ahead_is_resolved_again():
     assert isinstance(action, Reresolve) and action.pick.key == PICK.key
 
 
+def test_a_new_pick_replaces_a_stale_entry_without_resolving_it_again():
+    loaded = {"fake://fb": {**FB, "loaded_at": NOW - 5 * 3600}}
+    assert plan_ahead(playing(["fake://fb"]), PICK, loaded, set(), None, NOW) == Load(PICK)
+
+
+def test_stale_entry_that_failed_to_resolve_counts_as_nothing_ahead():
+    loaded = {"fake://fb": {**FB, "loaded_at": NOW - 5 * 3600}}
+    assert plan_ahead(playing(["fake://fb"]), None, loaded, {FB["key"]}, None, NOW) == NeedFallback()
+    stale_pick = {"fake://opus": {**PICK.as_dict(), "key": PICK.key, "loaded_at": NOW - 5 * 3600}}
+    assert plan_ahead(playing(["fake://opus"]), PICK, stale_pick, {PICK.key}, None, NOW) == NeedFallback()
+
+
 def test_fallback_when_nothing_is_queued_and_nothing_ahead():
     assert plan_ahead(playing(), None, {}, set(), None, NOW) == NeedFallback()
 
@@ -121,6 +133,11 @@ def test_artist_guard():
     assert not artist_ok("voodoo people", t)
     assert not artist_ok("the voodoo", t)  # "the" alone does not name an artist
     assert artist_ok("Prodigy", Track("x" * 11, "Firestarter", ("The Prodigy", "Keith Flint")))
+    assert artist_ok("RØRY hurt myself", Track("x" * 11, "hurt myself", ("RØRY",)))
+    assert artist_ok("Sigur Rós Hoppípolla", Track("x" * 11, "Hoppípolla", ("Sigur Rós",)))
+    assert artist_ok("U2 One", Track("x" * 11, "One", ("U2",)))
+    bootleg = Track("x" * 11, "Bring Me To Life (Bootleg)", ("xlout", "R3BEL"))
+    assert not artist_ok("Evanescence Bring Me To Life Bootleg", bootleg)
 
 
 def test_video_id_detection():
