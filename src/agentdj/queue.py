@@ -1,0 +1,185 @@
+"""Keeping exactly one track ahead: what to load next, the fallback pool, and the queue guards.
+
+Everything here is pure; the daemon executes the returned actions.
+"""
+
+from __future__ import annotations
+
+import random
+import re
+import time
+from collections.abc import Collection, Mapping
+from dataclasses import dataclass
+from typing import Any
+
+from agentdj.plugins import PlayerState, Track, track_key
+
+VIDEO_ID = re.compile(r"[\w-]{11}")
+
+
+def is_video_id(s: str) -> bool:
+    return bool(VIDEO_ID.fullmatch(s))
+
+
+GENERIC = {"the", "and", "feat"}  # words shared by too many artist names to identify one
+
+
+def _words(s: str) -> set[str]:
+    return set(re.findall(r"[a-z0-9]{3,}", s.lower())) - GENERIC
+
+
+def artist_ok(query: str, track: Track) -> bool:
+    """Artist guard: a search hit is only queued when the query names one of its artists (a word of
+    three or more characters in common), so a vague query can't queue a random cover."""
+    return bool(_words(query) & _words(" ".join(track.artists)))
+
+
+@dataclass(frozen=True)
+class Pick:
+    video_id: str
+    title: str
+    artist: str
+    length: float | None = None
+    tag: str = ""
+    why: str = ""
+    queued_at: float = 0.0
+
+    @property
+    def key(self) -> str:
+        return track_key(self.title, self.artist)
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "videoId": self.video_id,
+            "title": self.title,
+            "artist": self.artist,
+            "length": self.length,
+            "tag": self.tag,
+            "why": self.why,
+            "queued_at": self.queued_at,
+        }
+
+    @classmethod
+    def from_dict(cls, d: Mapping[str, Any]) -> Pick:
+        return cls(
+            d["videoId"],
+            d["title"],
+            d["artist"],
+            d.get("length"),
+            d.get("tag") or "",
+            d.get("why") or "",
+            d.get("queued_at") or 0.0,
+        )
+
+    @classmethod
+    def from_track(cls, t: Track, tag: str = "", why: str = "", now: float | None = None) -> Pick:
+        return cls(t.video_id, t.title, t.artist, t.length, tag, why, round(now or time.time()))
+
+
+# -------------------------------------------------------------- actions
+
+
+@dataclass(frozen=True)
+class Load:
+    pick: Pick
+
+
+@dataclass(frozen=True)
+class Reresolve:
+    pick: Pick  # the entry ahead, whose stream URL is about to expire
+
+
+@dataclass(frozen=True)
+class Adopt:
+    url: str  # the fallback ahead already is the agent's pick: relabel it
+    pick: Pick
+
+
+@dataclass(frozen=True)
+class NeedFallback:
+    pass
+
+
+Action = Load | Reresolve | Adopt | NeedFallback
+
+
+def plan_ahead(
+    st: PlayerState,
+    pick: Pick | None,
+    loaded: Mapping[str, Mapping[str, Any]],
+    failed: Collection[str],
+    cur_key: str | None,
+    now: float,
+    stale_s: float = 4 * 3600,
+) -> Action | None:
+    """Exactly one track after the current one: the agent's latest pick or, while there is none, a
+    fallback, so a skip never lands on silence.
+
+    `loaded` maps player URLs to the pick they were loaded for (plus "loaded_at"); `failed` holds
+    track keys that could not be loaded."""
+    ahead = st.ahead if st.current else ()  # an idle player keeps finished entries; nothing is ahead
+    upcoming = [loaded.get(u, {}).get("key") for u in ahead]
+    nxt = loaded.get(ahead[0]) if ahead else None
+    if nxt and now - nxt.get("loaded_at", 0) > stale_s:
+        return Reresolve(Pick.from_dict(nxt))
+    k = pick.key if pick else None
+    if pick and k not in failed and k != cur_key:
+        if upcoming != [k]:
+            return Load(pick)
+        if nxt and nxt.get("tag") == "fallback" and pick.tag != "fallback":
+            return Adopt(ahead[0], pick)
+        return None
+    if not upcoming:
+        return NeedFallback()
+    return None
+
+
+def fallback(
+    plays: list[Mapping[str, Any]],
+    now: float,
+    exclude: Collection[str] = (),
+    failed: Collection[str] = (),
+    avoid_recent_h: float = 6.0,
+    hour_window: int = 3,
+    rng: random.Random | None = None,
+) -> Pick | None:
+    """A track that went well before: liked, called a banger, or heard through at the desk with
+    good focus or a smile. Never one ever skipped or disliked, nothing from the last avoid_recent_h,
+    preferably one first played within hour_window hours of this time of day."""
+    rng = rng or random.Random()
+    bad = {
+        t["videoId"]
+        for t in plays
+        if "dislike" in (t.get("feedback") or []) or t.get("ended") in ("user_skip", "dislike_skip")
+    }
+    recent = {t["videoId"] for t in plays if t["start"] > now - avoid_recent_h * 3600}
+    skip = bad | recent | set(exclude)
+
+    def good(t: Mapping[str, Any]) -> bool:
+        fb = t.get("feedback") or []
+        focused = (t.get("kpm") or 0) >= 60 or (t.get("smile") or 0) >= 0.04
+        through = (t.get("heard_frac") or 0) >= 0.85 and t.get("ended") == "natural" and (t.get("face") or 0) >= 0.5
+        return "like" in fb or any("banger" in f for f in fb) or (through and focused)
+
+    pool = {
+        t["videoId"]: t
+        for t in plays
+        if t.get("videoId")
+        and t["videoId"] not in skip
+        and track_key(t["title"], t["artist"]) not in failed
+        and good(t)
+    }
+    if not pool:
+        return None
+    hour = time.localtime(now).tm_hour
+    near = [t for t in pool.values() if abs((time.localtime(t["start"]).tm_hour - hour + 12) % 24 - 12) <= hour_window]
+    t = rng.choice(near or list(pool.values()))
+    return Pick(
+        t["videoId"],
+        t["title"],
+        t["artist"],
+        t.get("length"),
+        "fallback",
+        "nothing queued ahead: auto-picked from tracks that went well",
+        round(now),
+    )

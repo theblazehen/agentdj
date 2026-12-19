@@ -1,0 +1,128 @@
+import random
+import time
+
+from agentdj.plugins import PlayerState, Track
+from agentdj.queue import Adopt, Load, NeedFallback, Pick, Reresolve, artist_ok, fallback, is_video_id, plan_ahead
+
+NOW = 1_800_000_000.0
+PICK = Pick("ddddddddd-4", "Opus", "Eric Prydz", 540, "probe", "long build")
+FB = {
+    "videoId": "ccccccccc_3",
+    "title": "Teardrop",
+    "artist": "Massive Attack",
+    "key": "Teardrop — Massive Attack",
+    "tag": "fallback",
+    "loaded_at": NOW - 60,
+}
+
+
+def playing(ahead=()):
+    return PlayerState("playing", "Voodoo People — The Prodigy", 10, 245, "fake://cur", tuple(ahead))
+
+
+# --- keep_ahead: the prototype's cases
+
+
+def test_loads_the_agents_pick_when_it_is_not_ahead():
+    assert plan_ahead(playing(), PICK, {}, set(), "Voodoo People — The Prodigy", NOW) == Load(PICK)
+
+
+def test_agents_pick_replaces_a_loaded_fallback():
+    assert plan_ahead(playing(["fake://fb"]), PICK, {"fake://fb": FB}, set(), None, NOW) == Load(PICK)
+
+
+def test_nothing_to_do_when_the_pick_is_already_ahead():
+    loaded = {"fake://opus": {**PICK.as_dict(), "key": PICK.key, "loaded_at": NOW - 60}}
+    assert plan_ahead(playing(["fake://opus"]), PICK, loaded, set(), None, NOW) is None
+
+
+def test_fallback_that_already_is_the_pick_is_adopted_not_reloaded():
+    pick = Pick("ccccccccc_3", "Teardrop", "Massive Attack", 330, "", "asked for it")
+    assert plan_ahead(playing(["fake://fb"]), pick, {"fake://fb": FB}, set(), None, NOW) == Adopt("fake://fb", pick)
+
+
+def test_stale_stream_url_ahead_is_resolved_again():
+    loaded = {"fake://opus": {**PICK.as_dict(), "key": PICK.key, "loaded_at": NOW - 5 * 3600}}
+    action = plan_ahead(playing(["fake://opus"]), PICK, loaded, set(), None, NOW)
+    assert isinstance(action, Reresolve) and action.pick.key == PICK.key
+
+
+def test_fallback_when_nothing_is_queued_and_nothing_ahead():
+    assert plan_ahead(playing(), None, {}, set(), None, NOW) == NeedFallback()
+
+
+def test_failed_pick_falls_back():
+    assert plan_ahead(playing(), PICK, {}, {PICK.key}, None, NOW) == NeedFallback()
+
+
+def test_pick_equal_to_current_track_is_not_loaded_again():
+    st = PlayerState("playing", PICK.key, 10, 540, "fake://opus", ())
+    assert plan_ahead(st, PICK, {}, set(), PICK.key, NOW) == NeedFallback()
+
+
+def test_idle_player_has_nothing_ahead_even_with_finished_entries():
+    st = PlayerState("stopped", None, 0, 0, None, ("fake://old",))
+    assert plan_ahead(st, PICK, {"fake://old": {"key": PICK.key, "loaded_at": NOW}}, set(), None, NOW) == Load(PICK)
+
+
+def test_fallback_ahead_is_kept_while_nothing_is_queued():
+    assert plan_ahead(playing(["fake://fb"]), None, {"fake://fb": FB}, set(), None, NOW) is None
+
+
+# --- fallback pool
+
+
+def _play(vid, start, **kw):
+    return {
+        "videoId": vid,
+        "title": vid,
+        "artist": "A",
+        "length": 200,
+        "start": start,
+        "ended": "natural",
+        "feedback": [],
+        **kw,
+    }
+
+
+def test_fallback_pool_rules():
+    day = 86400
+    plays = [
+        _play("liked", NOW - 2 * day, feedback=["like"]),
+        _play("banger", NOW - 2 * day, feedback=["said: absolute banger"]),
+        _play("focused", NOW - 2 * day, heard_frac=0.95, face=0.8, kpm=90),
+        _play("unfocused", NOW - 2 * day, heard_frac=0.95, face=0.8, kpm=10),
+        _play("skipped", NOW - 2 * day, feedback=["like"]),
+        _play("skipped", NOW - 3 * day, ended="user_skip"),
+        _play("disliked", NOW - 2 * day, feedback=["like", "dislike"]),
+        _play("recent", NOW - 3600, feedback=["like"]),
+    ]
+    picked = {fallback(plays, NOW, rng=random.Random(i)).video_id for i in range(60)}
+    assert picked == {"liked", "banger", "focused"}
+    fb = fallback(plays, NOW, exclude={"liked", "banger"}, failed={"focused — A"})
+    assert fb is None
+    assert fallback(plays, NOW, exclude={"banger", "focused"}).tag == "fallback"
+
+
+def test_fallback_prefers_this_time_of_day():
+    hour = time.localtime(NOW).tm_hour
+    near = NOW - 2 * 86400  # same hour two days ago
+    far = near + 8 * 3600 if hour < 12 else near - 8 * 3600
+    plays = [_play("near", near, feedback=["like"]), _play("far", far, feedback=["like"])]
+    assert {fallback(plays, NOW, rng=random.Random(i)).video_id for i in range(30)} == {"near"}
+
+
+# --- queue guards
+
+
+def test_artist_guard():
+    t = Track("aaaaaaaaaa1", "Voodoo People", ("The Prodigy",))
+    assert artist_ok("voodoo people prodigy", t)
+    assert not artist_ok("voodoo people", t)
+    assert not artist_ok("the voodoo", t)  # "the" alone does not name an artist
+    assert artist_ok("Prodigy", Track("x" * 11, "Firestarter", ("The Prodigy", "Keith Flint")))
+
+
+def test_video_id_detection():
+    assert is_video_id("dQw4w9WgXcQ") and is_video_id("a-b_c-d_e-f")
+    assert not is_video_id("voodoo people") and not is_video_id("dQw4w9WgXcQx")
