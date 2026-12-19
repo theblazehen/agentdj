@@ -1,0 +1,229 @@
+# agentdj design (v0.1)
+
+agentdj is a local daemon that plays music one track ahead, senses what the listener is doing, and
+wakes an agent (any MCP client, or a person at the CLI) when there is a pick to make. It learns from
+skips, likes and focus. v0.1 ports the behaviour of the `~/Projects/dj` prototype onto a store,
+plugin contracts and one wake engine.
+
+## Components
+
+```
+            sensors ──► bucket (10 s) ──► store (SQLite, WAL)
+               │  poll (1 s)                ▲
+               ▼                            │
+ player ◄── daemon tick (1 s) ──► wake engine ──► wakes table ──► API wait / MCP push
+   ▲            │
+ catalog ◄── loader thread          analyzer subprocess (nice 15) ──► features table
+               ▲
+  unix socket JSON API ◄── CLI (`agentdj ...`)  ◄── MCP server (`agentdj mcp`, stdio)
+```
+
+- **Daemon** (`agentdj.daemon`) owns the player, sensors, store and wake engine. Nothing else opens
+  the database or the player socket.
+- **API** (`agentdj.api`): newline-delimited JSON over a unix socket, default
+  `$XDG_RUNTIME_DIR/agentdj.sock`, mode 0600. Request `{"id", "method", "params"}`, reply
+  `{"id", "result"}` or `{"id", "error": {"message"}}`. Several requests may share a connection.
+- **CLI** (`agentdj.cli`) and **MCP server** (`agentdj.mcp_server`) are thin clients of the API.
+- **Store** (`agentdj.store`): one SQLite file, WAL mode, owned by the daemon process.
+- **Wake engine** (`agentdj.wakes`): pure `step(state, tick, config) -> (state, wakes)`.
+- **Queue logic** (`agentdj.queue`): pure `plan_ahead(...)`, fallback choice, artist guard.
+- **Summaries** (`agentdj.summary`): SQL aggregations over a play's buckets, and the one-line
+  format the agent reads.
+- **Importer** (`agentdj.importer`): reads the prototype's `data/*.jsonl`, never writes there.
+
+The daemon loop runs every second: apply queued commands, read the player, close or open plays,
+plan the track ahead, poll sensors, step the wake engine, store wakes. Every 10 s it takes a bucket
+from each sensor. Resolving stream URLs and running the analyzer happen off the loop thread.
+
+## Plugin contracts
+
+Plugins are classes found through entry points, one group per kind, constructed with their TOML
+table: `cls(config: dict)`. `agentdj.plugins` holds the Protocols.
+
+```python
+Retention = Literal["raw", "aggregated", "discarded"]
+
+class Sensor(Protocol):                       # group "agentdj.sensors"
+    name: str
+    retention: Mapping[str, Retention]        # every field take() may return
+    def start(self, ctx: SensorContext) -> None: ...
+    def stop(self) -> None: ...
+    def take(self) -> dict[str, Any]: ...     # contribution to the closing 10 s bucket; resets
+    def poll(self, now: float) -> Poll: ...   # every tick: live values, wake candidates, context
+
+@dataclass
+class Poll:
+    live: dict[str, Any]                      # memory only, e.g. present / absent_since
+    candidates: list[Candidate]               # sensor-raised wakes, e.g. overheard
+    context: str | None                       # one line appended to the track wake
+
+class SensorContext:                          # given to start()
+    bus: Bus                                  # in-process pub/sub, memory only (keys, clicks, frames)
+    record(kind, row) -> None                 # derived rows ("typed", "calib"); store whitelists columns
+    calib(kind, limit) -> list[dict]          # calibration samples kept across restarts
+    log(msg) -> None
+
+class Player(Protocol):                       # group "agentdj.players"
+    end_reliability: Mapping[EndReason, Reliability]   # declared: "exact" | "heuristic"
+    def start(self) -> None: ...
+    def stop(self) -> None: ...
+    def state(self) -> PlayerState: ...       # status, title, pos, length, current url, urls ahead
+    def load_next(self, url: str, title: str) -> None: ...  # drop everything after current, append
+                                              # url, restart playback if the player went idle
+    def take_ended(self) -> list[Ended]: ...  # (url, reason) since the last call
+    def skip(self) -> None: ...
+    def toggle_pause(self) -> None: ...
+    def add_volume(self, delta: int) -> None: ...
+
+EndReason = Literal["natural", "skip", "error"]
+
+class Catalog(Protocol):                      # group "agentdj.catalogs"
+    def search(self, query: str, limit: int = 5) -> list[Track]: ...
+    def radio(self, video_id: str, limit: int = 25) -> list[Track]: ...
+    def lookup(self, video_id: str) -> Track | None: ...
+    def resolve(self, video_id: str) -> str: ...   # playable stream URL (expires after hours)
+
+class Analyzer(Protocol):                     # group "agentdj.analyzers"
+    name: str
+    def available(self) -> bool: ...
+    def argv(self, video_id: str, url: str) -> list[str]: ...  # subprocess printing one JSON object
+    def describe(self, features: dict | None) -> str: ...
+
+class Learner(Protocol):                      # group "agentdj.learners"
+    def scored(self, plays, features) -> list[tuple[dict, float | None, str | None]]: ...
+    def lanes(self, plays, features, context, now) -> dict: ...
+    def ntest(self, plays, features, tag_a, tag_b, metric) -> dict: ...
+```
+
+v0.1 ships: sensors `input`, `window`, `face`, `mic`, `playback`, `typing`; player `mpv`; catalog
+`ytmusic` (ytmusicapi + yt-dlp); analyzer `essentia` (run as `nice -n 15 python -m
+agentdj.analyzers.essentia ID URL`, result cached by videoId); learner `bandit` (reward, lane
+Thompson bandit, permutation test). `agentdj_contrib` ships `gaze`, `room`, `phone`, `heartrate`,
+all off by default.
+
+Heavy imports (mediapipe, onnxruntime, model2vec, essentia) happen inside `start()` or the
+analyzer subprocess, so the declared retention of every sensor can be read without them.
+
+## Configuration
+
+`$XDG_CONFIG_HOME/agentdj/config.toml`; every key has a default (`agentdj.config.DEFAULTS`).
+`[sensors] enabled = [...]` picks sensors; `[sensors.<name>]` configures one. `[player] use`,
+`[catalog] use`, `[analyzer] use` (empty string disables), `[learner] use` pick the others.
+`[wakes]` holds the wake thresholds, `[retention]` the bucket retention window.
+
+## SQLite schema
+
+```sql
+tracks(video_id PK, title, artist, length)                       -- catalog identity
+plays(id PK, video_id, key, title, artist, length, start, end, heard, last_pos,
+      ended, end_reliability, queued, tag, why, summary JSON)    -- one row per play
+buckets(id PK, t, dur, play_id, playing, data JSON, pruned)      -- 10 s sensor buckets
+fields(name PK, sensor, retention)                               -- declared retention per field
+events(id PK, t, kind, play_id, data JSON)                       -- commands, loads, marks
+wakes(id PK, t, kind, text, notify, play_id)                     -- every wake; id is the cursor
+cursors(name PK, wake_id)                                        -- persistent consumer cursors
+feedback(id PK, t, play_id, kind, text, pos)                     -- like / dislike / say
+features(video_id PK, t, secs, analyzer, error, data JSON)       -- analyzer cache
+typed(id PK, t, words, label, topic, topic_sim, concepts, stats, scores, emb BLOB)  -- no text column
+calib(id PK, t, kind, data JSON)                                 -- e.g. gaze click calibration
+loaded(url PK, data JSON, loaded_at)                             -- player entries -> queued pick
+queue(slot PK, data JSON, t)                                     -- the agent's next pick
+meta(key PK, value)                                              -- schema version, imports
+```
+
+Track summaries are queries: `summary.summarize()` aggregates a play's buckets with SQLite JSON
+functions (`AVG(json_extract(...))`, `json_each` for time shares and emotion means) and the
+`typed`, `feedback` and `features` tables. When a play ends its summary is frozen into
+`plays.summary`, because aggregated bucket fields are later pruned (see retention). Fallback picks,
+"already played at" marks and learner inputs read `plays`.
+
+## Retention model
+
+Each sensor declares a retention for every field it returns from `take()`:
+
+- `raw`: stored in the bucket row and kept.
+- `aggregated`: stored in the bucket row for `[retention] aggregated_days` (default 2), then
+  removed from the row (`json_remove`); only the per-play aggregate in `plays.summary` survives.
+- `discarded`: never written; may be used live (wakes, `status`) and is then dropped.
+
+The store enforces it: `declare()` registers field ownership (a field belongs to one sensor), and
+`add_bucket()` writes only declared `raw` and `aggregated` fields. Undeclared fields are dropped and
+logged once. `prune()` runs hourly. `Poll.live` values and everything on the bus are never stored.
+
+Typing: characters typed are kept in memory only (`TypingTap`), capped at 20 000 characters. Once
+a minute the typing sensor takes them, computes the embedding, decoded topic words, concept axes and
+shape statistics, and drops the text. The `typed` table has no column that can hold the text, and
+`record("typed", row)` keeps only whitelisted derived keys. The text is never logged, published to a
+wake, or written to a bucket.
+
+## Wake rules
+
+`wakes.step(state, tick, cfg)` returns the new state and a list of `Wake(kind, text, notify)`.
+`notify=False` wakes are stored (for the record) but not delivered. Per-track flags reset when the
+play changes. Thresholds come from `[wakes]`.
+
+| kind | fires when | dedupe |
+|---|---|---|
+| `no_player` | the player cannot be reached | once until it is back |
+| `track` | a new play starts (not a resume after daemon start): "now: KEY (M:SS). Queue the next one. \|\| now's MUSIC \|\| prev: SUMMARY \|\| CONTEXT" | once per play |
+| `early` | `pos >= min(early_s, length/3)` and the play has a bucket; notify only for tags starting with `early_tags` while someone is at the desk | once per play |
+| `queue_empty` | playing, under `queue_empty_s` (40 s) left, no next pick | once per play |
+| `stopped` | player stopped with no next pick | once until playing again |
+| `paused` | paused for over `paused_s` (90 s): "paused for M:SS, M:SS into KEY." | once per play |
+| `away` | camera works, no face for `away_s` (180 s), music playing | once until back; while paused the flag is set silently |
+| `back` | face again after `away`; only while playing | with `away` |
+| `feedback` | like / dislike (+ skip) / say from the listener | every time |
+| `load_failed` | resolving or loading a pick failed | every time |
+| sensor candidate (e.g. `overheard`) | a sensor raises it; delivered only while playing and at most once per `gap_s` (600 s) per kind, otherwise stored silently | per kind |
+
+## Queue behaviour
+
+- Exactly one track ahead of the current one. `plan_ahead()` decides, each tick: re-resolve the
+  entry ahead when its URL is older than `stale_url_h` (4 h); load the agent's pick unless it is
+  already the one entry ahead, is the current track, or failed; adopt a fallback that already is
+  the pick (relabel, no reload); otherwise, with nothing ahead, load a fallback.
+- Fallback pool: plays liked, called a banger, or heard through (>= 85 %, natural end, face >= 0.5)
+  with focus (kpm >= 60 or smile >= 0.04); never anything skipped or disliked, not played in the
+  last 6 h, preferably first played within 3 h of this hour of day.
+- A pick that fails to load joins the failed set and raises `load_failed`.
+- The pick is consumed (cleared from `queue`) when its play starts.
+- `load_next` restarts an idle player (a skip past the last entry leaves mpv idle).
+- Queue by search applies the artist guard (a word of 3+ characters shared between the query and
+  the hit's artists); an 11-character videoId is looked up and queued without search or guard.
+  Hits played within 16 h are marked "already played at HH:MM".
+
+## End reasons
+
+The player reports `natural`, `skip` or `error` per entry (mpv `end-file` reasons `eof`, `stop`,
+`error`) and declares each as `exact`. The daemon refines a skip with its own commands:
+`user_skip`, `dislike_skip`, `agent_skip`; a skip it did not issue is `skipped_via_player_controls`.
+When no report exists (daemon restart), it falls back to the prototype's heuristic (natural when
+within 15 s of the end) and records `end_reliability = "heuristic"`.
+
+## Delivery of wakes
+
+Every wake is a row in `wakes`; its id is the cursor.
+
+1. MCP notification `notifications/agentdj/wake` with `{id, t, kind, text}` to every connected MCP
+   client, after `notifications/initialized`.
+2. With `agentdj mcp --claude-channel`, the server declares the experimental `claude/channel`
+   capability and also sends `notifications/claude/channel` with `{content: text, meta: {kind,
+   wake_id}}`.
+3. The MCP `wait` tool long-polls the daemon for up to 290 s and returns the wakes since its
+   cursor, or "nothing yet", so client tool deadlines never hit. The push stream and the wait tool
+   keep separate in-memory cursors that start at the newest wake when the server starts.
+
+`agentdj wait` mirrors the tool with the persistent daemon-side cursor `cli` (first use starts at
+the newest wake, so history is not replayed).
+
+The MCP server is a small JSON-RPC 2.0 stdio implementation (initialize, ping, tools, resources)
+rather than the `mcp` SDK: it must send unsolicited custom notifications and an experimental
+capability, which the SDK's typed notification API does not model. The `[mcp]` extra is kept for
+the documented install command and pulls nothing.
+
+## Deferred from the prototype
+
+- Webcam contact sheets and early-read stills: they store images of the listener, which the
+  derived-only retention model does not allow.
+- `dj heard` (room transcript search): the room plugin feeds the track wake context line and
+  `overheard` wakes; a separate transcript reader is not part of v0.1.
