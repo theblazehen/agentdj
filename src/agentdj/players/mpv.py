@@ -1,0 +1,176 @@
+"""mpv over its JSON IPC socket.
+
+By default mpv runs as its own systemd user unit (`agentdj-mpv`), so restarting the daemon never
+interrupts the music. `spawn = "child"` runs it as a child process instead, `spawn = "none"` only
+connects to an mpv someone else started with `--input-ipc-server`.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import socket
+import subprocess
+import threading
+import time
+from collections.abc import Mapping
+from typing import Any
+
+from agentdj.plugins import Ended, EndReason, PlayerState, Reliability
+
+BASE_ARGS = ["--idle=yes", "--no-video", "--no-terminal", "--prefetch-playlist=yes", "--gapless-audio=yes"]
+REASONS: dict[str, EndReason] = {"eof": "natural", "stop": "skip", "error": "error"}
+
+
+class MpvError(RuntimeError):
+    pass
+
+
+class MpvPlayer:
+    # mpv's end-file event says why each entry ended
+    end_reliability: Mapping[EndReason, Reliability] = {"natural": "exact", "skip": "exact", "error": "exact"}
+
+    def __init__(self, config: Mapping[str, Any] | None = None) -> None:
+        c = dict(config or {})
+        self.sock_path = c.get("socket") or os.path.join(os.environ.get("XDG_RUNTIME_DIR", "/tmp"), "agentdj-mpv.sock")
+        self.spawn = c.get("spawn", "systemd-run")
+        self.unit = c.get("unit", "agentdj-mpv")
+        self.args = [*BASE_ARGS, f"--volume={c.get('volume', 70)}", *c.get("args", [])]
+        self.lock = threading.Lock()
+        self.rid = 0
+        self.sock: socket.socket | None = None
+        self.rf: Any = None
+        self.child: subprocess.Popen | None = None
+        self.ended: list[Ended] = []
+        self.entries: dict[int, str] = {}  # mpv playlist entry id -> filename
+
+    # -- connection
+
+    def start(self) -> None:
+        try:
+            self._connect()
+            return
+        except OSError:
+            pass
+        if self.spawn == "none":
+            raise MpvError(f"no mpv listening on {self.sock_path}")
+        mpv = shutil.which("mpv") or "mpv"
+        argv = [mpv, *self.args, f"--input-ipc-server={self.sock_path}"]
+        if self.spawn == "systemd-run":
+            # a dead leftover unit would block the name; stopping a missing unit is harmless
+            subprocess.run(["systemctl", "--user", "stop", self.unit], capture_output=True)
+            subprocess.run(
+                ["systemd-run", "--user", f"--unit={self.unit}", "--collect", "--quiet", *argv],
+                check=True,
+                capture_output=True,
+            )
+        else:
+            self.child = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
+        for _ in range(50):
+            time.sleep(0.1)
+            try:
+                self._connect()
+                return
+            except OSError:
+                pass
+        raise MpvError("mpv did not start")
+
+    def _connect(self) -> None:
+        s = socket.socket(socket.AF_UNIX)
+        s.settimeout(10)
+        s.connect(self.sock_path)
+        self.sock, self.rf = s, s.makefile("rb")
+
+    def stop(self) -> None:
+        if self.sock:
+            self.sock.close()
+            self.sock = None
+        if self.child:
+            self.child.terminate()
+            self.child.wait(5)
+            self.child = None
+
+    def cmd(self, command: list | dict) -> Any:
+        with self.lock:
+            if self.sock is None:
+                self._connect()
+            self.rid += 1
+            assert self.sock is not None
+            try:
+                self.sock.sendall(json.dumps({"command": command, "request_id": self.rid}).encode() + b"\n")
+                while line := self.rf.readline():
+                    msg = json.loads(line)
+                    if "event" in msg:
+                        self._event(msg)
+                        continue
+                    if msg.get("request_id") != self.rid:
+                        continue
+                    if msg["error"] == "property unavailable":
+                        return None
+                    if msg["error"] != "success":
+                        raise MpvError(f"mpv {command}: {msg['error']}")
+                    return msg.get("data")
+            except OSError as e:
+                self.sock = None
+                raise MpvError(f"mpv socket: {e}") from e
+            self.sock = None
+            raise MpvError("mpv went away")
+
+    def _event(self, msg: dict) -> None:
+        if msg["event"] != "end-file":
+            return
+        url = self.entries.get(msg.get("playlist_entry_id", -1))
+        reason = REASONS.get(msg.get("reason", ""))
+        if url and reason:
+            self.ended.append(Ended(url, reason, msg.get("file_error", "")))
+
+    def get(self, prop: str) -> Any:
+        return self.cmd(["get_property", prop])
+
+    # -- Player contract
+
+    def state(self) -> PlayerState:
+        idle = self.get("idle-active")
+        playlist = self.get("playlist") or []
+        for e in playlist:
+            if "id" in e:
+                self.entries[e["id"]] = e["filename"]
+        cur_i = next((i for i, e in enumerate(playlist) if e.get("current")), -1)
+        current = None if idle or cur_i < 0 else playlist[cur_i]["filename"]
+        return PlayerState(
+            status="stopped" if idle else "paused" if self.get("pause") else "playing",
+            title=None if idle else self.get("media-title"),
+            pos=float(self.get("time-pos") or 0.0),
+            length=float(self.get("duration") or 0.0),
+            current=current,
+            ahead=tuple(e["filename"] for e in playlist[cur_i + 1 :]) if current else (),
+        )
+
+    def load_next(self, url: str, title: str) -> None:
+        pl = self.get("playlist") or []
+        cur_i = next((i for i, e in enumerate(pl) if e.get("current")), -1)
+        for i in range(len(pl) - 1, cur_i, -1):  # the previous pick (or everything, when idle)
+            self.cmd(["playlist-remove", i])
+        for _ in range(max(cur_i, 0)):  # entries already played
+            self.cmd(["playlist-remove", 0])
+        self.cmd({"name": "loadfile", "url": url, "flags": "append-play", "options": {"force-media-title": title}})
+        if self.get("idle-active"):  # a skip past the last entry leaves mpv idle; append-play won't restart it
+            self.cmd(["playlist-play-index", (self.get("playlist-count") or 1) - 1])
+        for e in self.get("playlist") or []:
+            if "id" in e:
+                self.entries[e["id"]] = e["filename"]
+
+    def take_ended(self) -> list[Ended]:
+        with self.lock:
+            out, self.ended = self.ended, []
+        return out
+
+    def skip(self) -> None:
+        self.cmd(["playlist-next", "force"])
+
+    def toggle_pause(self) -> None:
+        self.cmd(["cycle", "pause"])
+
+    def add_volume(self, delta: int) -> None:
+        self.cmd(["add", "volume", delta])
