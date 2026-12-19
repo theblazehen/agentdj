@@ -3,18 +3,22 @@
 import sys
 import threading
 import time
+from types import SimpleNamespace
 
 import pytest
 
 from agentdj import cli
+from agentdj import queue as queue_mod
 from agentdj import summary as summ
 from agentdj.api import ApiError, ApiServer
 from agentdj.daemon import Daemon, _Cmd
 from agentdj.learners.bandit import BanditLearner
+from agentdj.players.mpv import MpvPlayer
 from agentdj.plugins import Track
 from agentdj.queue import Pick
 from agentdj.store import Store
 from tests.conftest import TRACKS, FakeCatalog, FakePlayer, FakeSensor, until
+from tests.test_mpv import MovingMpv
 
 
 def run(d, capsys, *args):
@@ -809,3 +813,103 @@ def test_lanes_without_a_camera_use_the_away_context_past_plays_are_filed_under(
     res = d.api_lanes()
     by = {x["lane"]: x for x in res["lanes"]}
     assert res["context"]["at_desk"] is False and by["driving"]["n"] == 5
+
+
+def test_entries_that_end_while_mpv_is_read_are_recorded_and_consumed(make_daemon, short_dir):
+    fake = MovingMpv(str(short_dir / "mpv.sock"))
+    try:
+        catalog = FakeCatalog(TRACKS)
+        d, tick = manual(make_daemon, player=MpvPlayer({"socket": fake.path, "spawn": "none"}), catalog=catalog)
+        d.api_queue("aaaaaaaaaa1")
+        tick()
+        tick()
+        d.api_queue("ccccccccc_3", tag="x")
+        tick()
+        assert d.player.state().ahead == ("fake://ccccccccc_3",)
+        # after mpv answers the playlist, Voodoo People ends and Teardrop starts and is skipped
+        fake.move_after_playlist = ["eof", "stop"]
+        tick()
+        tick()
+        plays = d.store.plays()
+        assert [(p["title"], p["ended"], p["tag"]) for p in plays] == [
+            ("Voodoo People", "natural", ""),
+            ("Teardrop", "skipped_via_player_controls", "x"),
+        ]
+        assert d.store.pick() is None and catalog.resolved.count("ccccccccc_3") == 1 and d.cur is None
+    finally:
+        fake.close()
+
+
+class StalePlayer(FakePlayer):
+    """Answers reads from `stale` first: states from before the player moved on."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.stale: list = []
+
+    def state(self):
+        return self.stale.pop() if self.stale else super().state()
+
+
+@pytest.mark.parametrize("stale_reads", [1, 3])
+def test_a_read_older_than_the_players_end_reports_loses_no_play(make_daemon, stale_reads):
+    player, catalog = StalePlayer(), FakeCatalog(TRACKS)
+    d, tick = manual(make_daemon, player=player, catalog=catalog)
+    d.api_queue("aaaaaaaaaa1")
+    tick()
+    tick()
+    d.api_queue("ccccccccc_3", tag="x")
+    tick()
+    before = player.state()
+    player.finish()  # Voodoo People ends, Teardrop starts and is skipped...
+    player.skip()
+    player.stale = [before] * stale_reads  # ...while the daemon reads the player as it was before
+    tick()
+    tick()
+    plays = d.store.plays()
+    assert [(p["title"], p["ended"], p["tag"]) for p in plays] == [
+        ("Voodoo People", "natural", ""),
+        ("Teardrop", "skipped_via_player_controls", "x"),
+    ]
+    assert d.store.pick() is None and catalog.resolved.count("ccccccccc_3") == 1 and d.cur is None
+
+
+def test_a_pick_queued_again_after_another_while_it_resolves_is_a_new_queue_write(make_daemon, monkeypatch):
+    monkeypatch.setattr(queue_mod, "time", SimpleNamespace(time=lambda: 1_000_000.0))  # all in one second
+    catalog = GatedCatalog(TRACKS)  # resolving Opus waits for the gate
+    catalog.bad.add("ddddddddd-4")
+    d, tick = manual(make_daemon, catalog=catalog)
+    first = d.api_queue("ddddddddd-4", tag="a")["queued"]
+    d.tick(time.time())  # resolving Opus as queued first
+    assert d.resolving.is_set()
+    d.api_queue("ccccccccc_3")
+    again = d.api_queue("ddddddddd-4", tag="a")["queued"]  # Opus -> Teardrop -> Opus
+    assert {**first, "rev": 0} == {**again, "rev": 0} and again["rev"] > first["rev"]
+    catalog.gate.set()  # the first resolution fails
+    until(lambda: not d.resolving.is_set())
+    assert "ddddddddd-4" not in d.failed and not d.pending_failures
+    catalog.bad.clear()
+    tick()
+    tick()
+    assert d.cur["key"] == "Opus — Eric Prydz" and d.store.pick() is None
+
+
+@pytest.mark.parametrize("start", ["now", "natural end"])
+def test_a_loaded_pick_queued_again_plays_under_its_new_tag_when_it_starts_before_a_tick(make_daemon, start):
+    player, catalog = FakePlayer(), FakeCatalog(TRACKS)
+    d, tick = manual(make_daemon, player=player, catalog=catalog)
+    d.api_queue("aaaaaaaaaa1")
+    tick()
+    tick()
+    d.api_queue("ccccccccc_3", tag="x")
+    tick()
+    d.api_queue("ccccccccc_3", tag="probe", why="check the drop")
+    if start == "now":  # the agent plays it at once, before a tick relabels the loaded entry
+        d._apply(_Cmd("now", {"video_id": "ccccccccc_3"}), time.time())
+    else:
+        player.finish()
+    tick()
+    assert (d.cur["key"], d.cur["tag"], d.cur["why"]) == ("Teardrop — Massive Attack", "probe", "check the drop")
+    row = d.store.play(d.cur["id"])
+    assert (row["tag"], row["why"]) == ("probe", "check the drop")
+    assert d.store.pick() is None and catalog.resolved.count("ccccccccc_3") == 1

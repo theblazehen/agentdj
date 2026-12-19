@@ -21,6 +21,7 @@ from agentdj.plugins import Ended, EndReason, PlayerState, Reliability
 
 BASE_ARGS = ["--idle=yes", "--no-video", "--no-terminal", "--prefetch-playlist=yes", "--gapless-audio=yes"]
 REASONS: dict[str, EndReason] = {"eof": "natural", "stop": "skip", "error": "error"}
+STATE_READS = 3  # reads of the player state while entries start or end during them
 
 
 class MpvError(RuntimeError):
@@ -46,6 +47,7 @@ class MpvPlayer:
         self.entries: dict[int, str] = {}  # mpv playlist entry id -> filename
         # end-file events for entry ids not seen yet (a load can fail before we list the playlist)
         self.orphans: dict[int, tuple[EndReason, str]] = {}
+        self.file_events = 0  # start-file and end-file events received: the playlist moved
 
     # -- connection
 
@@ -120,6 +122,8 @@ class MpvPlayer:
             raise MpvError("mpv went away")
 
     def _event(self, msg: dict) -> None:
+        if msg["event"] in ("start-file", "end-file"):
+            self.file_events += 1
         if msg["event"] != "end-file" or (reason := REASONS.get(msg.get("reason", ""))) is None:
             return
         eid, detail = msg.get("playlist_entry_id", -1), msg.get("file_error", "")
@@ -142,16 +146,28 @@ class MpvPlayer:
     # -- Player contract
 
     def state(self) -> PlayerState:
-        idle = self.get("idle-active")
-        playlist = self.get("playlist") or []
+        """One consistent read: mpv answers one property at a time, so the read is repeated while
+        an entry starts or ends during it (the properties could describe different entries)."""
+        for _ in range(STATE_READS):
+            with self.lock:
+                seen = self.file_events
+            idle = self.get("idle-active")
+            playlist = self.get("playlist") or []
+            paused = not idle and self.get("pause")
+            title = None if idle else self.get("media-title")
+            pos = float(self.get("time-pos") or 0.0)
+            length = float(self.get("duration") or 0.0)
+            with self.lock:
+                if self.file_events == seen:
+                    break
         self._register(playlist)
         cur_i = next((i for i, e in enumerate(playlist) if e.get("current")), -1)
         current = None if idle or cur_i < 0 else playlist[cur_i]["filename"]
         return PlayerState(
-            status="stopped" if idle else "paused" if self.get("pause") else "playing",
-            title=None if idle else self.get("media-title"),
-            pos=float(self.get("time-pos") or 0.0),
-            length=float(self.get("duration") or 0.0),
+            status="stopped" if idle else "paused" if paused else "playing",
+            title=title,
+            pos=pos,
+            length=length,
             current=current,
             ahead=tuple(e["filename"] for e in playlist[cur_i + 1 :]) if current else (),
         )

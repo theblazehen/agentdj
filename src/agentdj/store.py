@@ -177,6 +177,7 @@ class Store:
         self.sensor_text_s = sensor_text_h * 3600
         self.log = log
         self._warned: set[tuple[str, str]] = set()
+        self.last_rev = 0  # the revision of the latest queue write in this run
         with self.lock:
             self.db.execute("PRAGMA journal_mode=WAL")
             self.db.execute("PRAGMA synchronous=NORMAL")
@@ -557,8 +558,16 @@ class Store:
         rows = self.q("SELECT * FROM loaded ORDER BY loaded_at")
         return {r["url"]: {**json.loads(r["data"]), "loaded_at": r["loaded_at"]} for r in rows}
 
-    def set_pick(self, data: Mapping[str, Any]) -> None:
-        self.x("INSERT OR REPLACE INTO queue VALUES ('next', ?, ?)", (json.dumps(data), time.time()))
+    def set_pick(self, data: Mapping[str, Any]) -> dict:
+        """Make `data` the agent's pick under a new revision ("rev"), unique and increasing over
+        every queue write: the same pick queued twice is two writes, told apart by revision.
+        Returns the stored pick."""
+        with self.lock:
+            old = self.pick()
+            self.last_rev = max(time.time_ns(), self.last_rev + 1, int((old or {}).get("rev") or 0) + 1)
+            stored = {**data, "rev": self.last_rev}
+            self.x("INSERT OR REPLACE INTO queue VALUES ('next', ?, ?)", (json.dumps(stored), time.time()))
+            return stored
 
     def clear_pick(self, data: Mapping[str, Any]) -> bool:
         """Remove the pick if it still is `data` (a pick queued since then stays)."""

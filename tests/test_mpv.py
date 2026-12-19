@@ -129,6 +129,23 @@ def fake(short_dir):
     f.close()
 
 
+class MovingMpv(FakeMpv):
+    """Moves on right after answering the next read of the playlist, before the rest of the state
+    is read: the current entry ends with each reason in `move_after_playlist`, in turn."""
+
+    def __init__(self, path: str) -> None:
+        super().__init__(path)
+        self.move_after_playlist: list[str] = []
+
+    def run(self, cmd):
+        out = super().run(cmd)
+        if cmd == ["get_property", "playlist"] and self.move_after_playlist:
+            for reason in self.move_after_playlist:
+                self.end(reason)
+            self.move_after_playlist = []
+        return out
+
+
 def player(path):
     p = MpvPlayer({"socket": path, "spawn": "none"})
     p.start()
@@ -263,3 +280,17 @@ def test_load_error_before_the_entry_is_listed_is_still_reported(fake):
     p = player(fake.path)
     p.load_next("bad://x", "T — A")
     assert Ended("bad://x", "error", "unrecognized file format") in p.take_ended()
+
+
+def test_a_read_during_which_entries_end_describes_one_moment(short_dir):
+    fake = MovingMpv(str(short_dir / "moving.sock"))
+    try:
+        p = player(fake.path)
+        p.load_next("u1", "One — A")
+        p.load_next("u2", "Two — B")
+        fake.move_after_playlist = ["eof", "stop"]  # One ends, Two starts and is skipped mid-read
+        st = p.state()
+        assert (st.status, st.title, st.current, st.ahead) == ("stopped", None, None, ())
+        assert [(e.url, e.reason) for e in p.take_ended()] == [("u1", "natural"), ("u2", "skip")]
+    finally:
+        fake.close()

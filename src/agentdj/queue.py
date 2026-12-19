@@ -64,6 +64,7 @@ class Pick:
     tag: str = ""
     why: str = ""
     queued_at: float = 0.0
+    rev: int = 0  # the queue write that made it the pick (0: never queued, e.g. a fallback)
 
     @property
     def key(self) -> str:
@@ -78,6 +79,7 @@ class Pick:
             "tag": self.tag,
             "why": self.why,
             "queued_at": self.queued_at,
+            "rev": self.rev,
         }
 
     @classmethod
@@ -90,6 +92,7 @@ class Pick:
             d.get("tag") or "",
             d.get("why") or "",
             d.get("queued_at") or 0.0,
+            d.get("rev") or 0,
         )
 
     @classmethod

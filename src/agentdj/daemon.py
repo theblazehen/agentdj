@@ -64,6 +64,8 @@ NATURAL_TAIL_S = 15  # heuristic: an end within this many seconds of the track's
 WAIT_MAX_S = 290.0
 NOW_WAIT_S = 40.0  # `now` waits this long for the agent's pick to load before giving up
 PLAYED_URLS = 200  # player entries remembered as having become a play
+UNSEEN_MAX = 30  # unseen ended entries kept for recording (as many as loaded entries are kept)
+STALE_REREADS = 2  # extra reads of a player whose read is older than its end reports
 ANALYZE_TIMEOUT_S = 900
 
 
@@ -132,6 +134,9 @@ class Daemon:
         # player entries whose latest load became a play (ordered set, under lock); a load of a URL
         # takes it out again, so an error ending that load counts as a failed load
         self.played_urls: dict[str, None] = {}
+        # loaded entries the player reported ended before their load became a play (in order, under
+        # lock): recorded once no play is open, kept until then
+        self.unseen: list[str] = []
         self.failed: dict[str, str] = {}  # videoId -> track key, picks that could not be loaded (under lock)
         self.resolving = threading.Event()
         self.load_gen = 0  # loads finished; a tick plans only when none finished since it read the player
@@ -349,27 +354,33 @@ class Daemon:
         try:
             st = self.player.state()
             ended = self.player.take_ended()
+            for _ in range(STALE_REREADS):
+                # an end reported for the entry the read shows as current came after the read
+                # (the player moved on while it was read): read it again
+                if not st.current or all(e.url != st.current for e in ended):
+                    break
+                st = self.player.state()
+                ended += self.player.take_ended()
         except Exception as e:
             self.player_ok, self.player_error, self.player_retry_at = False, str(e), now + 1
             self.log(f"player: {e}")
             return None
-        unseen = self._player_ends(ended)
+        self._player_ends(ended)
         self.st = st
-        if (np := self._sync_play(st, now, unseen)) is not None:
+        if (np := self._sync_play(st, now)) is not None:
             self.new_play = np
         return st
 
     def _is_current(self, video_id: str | None) -> bool:
         return bool(video_id) and self.cur is not None and self.cur.get("video_id") == video_id
 
-    def _player_ends(self, ended: list[Ended]) -> list[str]:
+    def _player_ends(self, ended: list[Ended]) -> None:
         """Keep the player's end reports for the plays they end. An entry that ends in an error
         before its load became a play could not be played at all: its pick joins the failed set
-        (once) and raises load_failed, so it is not loaded again. Returns the URLs, in order, of
-        the other entries that ended before their load became a play: they started and ended
-        between two reads of the player."""
+        (once) and raises load_failed, so it is not loaded again. The other entries that ended
+        before their load became a play started and ended between two reads of the player: they
+        join self.unseen, in order, until _sync_play can record them."""
         loaded = None
-        unseen: list[str] = []
         for e in ended:
             with self.lock:
                 played = e.url in self.played_urls
@@ -385,8 +396,10 @@ class Daemon:
                     continue
             self.ends[e.url] = e
             if not played:
-                unseen.append(e.url)
-        return unseen
+                with self.lock:
+                    if e.url not in self.unseen:
+                        self.unseen.append(e.url)
+                    del self.unseen[:-UNSEEN_MAX]
 
     def _step(self, tick: Tick) -> list[Wake]:
         self.wstate, wakes = step(self.wstate, tick, self.wcfg)
@@ -476,12 +489,13 @@ class Daemon:
             if cur is self.cur:
                 self.cur, self.ended_by, self.pending_skip = None, None, None
 
-    def _sync_play(self, st: PlayerState, now: float, unseen: list[str] | None = None) -> NewPlay | None:
+    def _sync_play(self, st: PlayerState, now: float) -> NewPlay | None:
         """Close the current play once the player has left it (another entry, or idle), record the
-        entries that started and ended since the last read (`unseen`), and open a play for a new
+        entries that started and ended since the last read (self.unseen), and open a play for a new
         current entry, named by the player or, while it shows no title yet, by what was stored when
         the entry was loaded. On the first read after a start, a play left open by the previous run
-        continues if the player is still on it, and is closed otherwise."""
+        continues if the player is still on it, and is closed otherwise. Unseen entries wait while
+        a play is open (a read that still showed it), so they are recorded after it, in order."""
         first, self.first_read = self.first_read, False
         if first and (op := self.store.open_play()) is not None:
             meta = self.store.loaded().get(st.current or "")
@@ -496,8 +510,10 @@ class Daemon:
             self._close({**op, "url": None, "buckets": 0}, now)
         if self.cur and st.current != self.cur["url"]:
             self._close(self.cur, now)
-        if unseen and self.cur is None:
+        if self.unseen and self.cur is None:
             loaded = self.store.loaded()
+            with self.lock:
+                unseen, self.unseen = self.unseen, []
             for url in unseen:
                 with self.lock:
                     played = url in self.played_urls
@@ -528,6 +544,11 @@ class Daemon:
     def _new_play(self, st: PlayerState, key: str, meta: dict | None, now: float, resumed: bool) -> NewPlay:
         if meta is None:
             meta = next((v for v in reversed(self.store.loaded().values()) if v.get("key") == key), None)
+        # the agent's pick, when it is this track, is consumed now; queued again since its entry was
+        # loaded, its latest tag and reason are the ones this play goes by
+        q = self.store.pick()
+        if q and meta and meta.get("videoId") and q.get("videoId") == meta["videoId"]:
+            meta = {**meta, **q}
         prev, self.last_summary = self.last_summary, None
         title, _, artist = key.partition(" — ")
         cur = {
@@ -550,7 +571,7 @@ class Daemon:
         self.store.add_event(now, "play", {"key": cur["key"]}, cur["id"])
         # the agent's pick is consumed once it starts; left queued it would be loaded again after
         # every later track. A pick queued meanwhile stays.
-        if (q := self.store.pick()) and self._is_current(q["videoId"]):
+        if q and self._is_current(q["videoId"]):
             self.store.clear_pick(q)
         if resumed:
             self.log(f"resumed: {key}")
@@ -627,26 +648,33 @@ class Daemon:
             return False
         return refresh is None or st.ahead[:1] == (refresh,)
 
+    def _superseded(self, expect: dict | None) -> bool:
+        """Whether the agent's pick has been written since it was `expect` (queue writes are told
+        apart by revision: the same track queued again is a new write)."""
+        return (self.store.pick() or {}).get("rev") != (expect or {}).get("rev")
+
     def _load(self, pick: Pick, expect: dict | None, refresh: str | None = None) -> None:
         """Resolve and load `pick`, planned while the agent's pick was `expect`. If the agent has
-        queued something else since, or the player has moved on so the plan no longer holds, the
+        queued anything since, or the player has moved on so the plan no longer holds, the
         result is dropped and the next tick plans again. The entry's metadata is published before
         the player can start it."""
         try:
             url = self.catalog.resolve(pick.video_id)
-            if self.store.pick() != expect or not self._still_planned(pick, refresh):
+            if self._superseded(expect) or not self._still_planned(pick, refresh):
                 return
             now = time.time()
             self.store.set_loaded(url, {**pick.as_dict(), "key": pick.key}, now)
             with self.lock:  # this load has not played yet, whatever an earlier load of the URL did
                 self.played_urls.pop(url, None)
+                if url in self.unseen:
+                    self.unseen.remove(url)
             self.player.load_next(url, pick.key)
             self.store.add_event(now, "loaded", {"key": pick.key, "tag": pick.tag})
             if self.analyzer and self.store.features(pick.video_id) is None:
                 self.pool.submit(self._analyze_logged, pick.video_id, url)
         except Exception as e:
             with self.lock:  # api_queue replaces the pick under this lock: a superseded load fails quietly
-                if self.store.pick() != expect:
+                if self._superseded(expect):
                     self.log(f"load {pick.key}: dropped, the pick changed while it resolved ({type(e).__name__})")
                 else:
                     self.failed[pick.video_id] = pick.key
@@ -892,9 +920,9 @@ class Daemon:
         p = Pick.from_track(t, tag, why)
         with self.lock:  # with the failed set, so a load of the previous pick failing now cannot mark this one
             self.failed.pop(p.video_id, None)
-            self.store.set_pick(p.as_dict())
-        self.store.add_event(time.time(), "queue", p.as_dict())
-        return {"queued": p.as_dict(), "hits": hits}
+            queued = self.store.set_pick(p.as_dict())
+        self.store.add_event(time.time(), "queue", queued)
+        return {"queued": queued, "hits": hits}
 
     def api_similar(self, query: str, pick: int = 0) -> dict:
         t, hits, i, _ = self._find(query, pick)
