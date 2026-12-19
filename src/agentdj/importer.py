@@ -138,7 +138,14 @@ def import_dir(
         for f in _lines(src / "features.jsonl"):
             if f.get("videoId"):
                 feats[f["videoId"]] = f  # newest line wins
+        # a cached analysis is replaced only by a better one: a success over a failure, else a
+        # newer one of the same kind; so an import never undoes an analysis made here
+        have = {
+            r["video_id"]: (r["error"] is None, r["t"] or 0) for r in store.q("SELECT video_id, error, t FROM features")
+        }
         for vid, f in feats.items():
+            if vid in have and have[vid] >= (not f.get("error"), f.get("t") or 0):
+                continue
             data = {k: v for k, v in f.items() if k not in ("videoId", "t", "secs", "error")}
             store.put_features(
                 vid,

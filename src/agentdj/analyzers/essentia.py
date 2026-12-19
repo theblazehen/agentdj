@@ -8,7 +8,7 @@ beta-range amplitude modulation), where the vocals sit, and lyric density from Y
 TensorFlow is heavy, so the daemon runs this module as its own niced process per track; it prints
 one JSON object and never touches the store:
 
-    python -m agentdj.analyzers.essentia VIDEO_ID AUDIO_URL --models DIR
+    python -m agentdj.analyzers.essentia --models DIR -- VIDEO_ID AUDIO_URL
 """
 
 from __future__ import annotations
@@ -86,6 +86,7 @@ class EssentiaAnalyzer:
         return Path(self.models, "discogs-effnet-bs64-1.pb").exists()
 
     def argv(self, video_id: str, url: str) -> list[str]:
+        # a videoId may start with "-": the positionals go after "--"
         return [
             "nice",
             "-n",
@@ -93,10 +94,11 @@ class EssentiaAnalyzer:
             self.python,
             "-m",
             "agentdj.analyzers.essentia",
-            video_id,
-            url,
             "--models",
             self.models,
+            "--",
+            video_id,
+            url,
         ]
 
     def describe(self, features: dict | None) -> str:
@@ -258,13 +260,17 @@ def analyze(video_id: str, url: str, mdir: Path) -> dict:
     return f
 
 
-def main() -> None:
-    os.environ.setdefault("TF_CPP_MIN_LOG_LEVEL", "3")
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap = argparse.ArgumentParser(prog="agentdj.analyzers.essentia")
+    ap.add_argument("--models", required=True)
     ap.add_argument("video_id")
     ap.add_argument("url")
-    ap.add_argument("--models", required=True)
-    a = ap.parse_args()
+    return ap.parse_args(argv)
+
+
+def main() -> None:
+    os.environ.setdefault("TF_CPP_MIN_LOG_LEVEL", "3")
+    a = parse_args()
     print(json.dumps(analyze(a.video_id, a.url, Path(a.models))), flush=True)
 
 

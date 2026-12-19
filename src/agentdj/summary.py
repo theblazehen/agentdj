@@ -229,7 +229,7 @@ def summarize(
         "pauses_pm": rate("pauses", 1),
         "phone_apps": [x["v"] for x in apps],
         "emotion": emotion or None,
-        "bksp_frac": r(a["sum_bksp"] / keys) if keys else None,
+        "bksp_frac": r(a["sum_bksp"] / keys) if keys and a["sum_bksp"] is not None else None,
         "mouse_ppm": rate("mouse_px"),
         "typed": _label_shares(store, pid, "typed", 3),
         "gaze_mon": _shares(store, pid, "gaze_mon", 3, mean=True),

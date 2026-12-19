@@ -14,7 +14,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
-from agentdj.plugins import Retention
+from agentdj.plugins import FIELD_NAME, Retention
 from agentdj.sensors.typing import CONCEPTS, PROTOTYPES
 
 SCHEMA_VERSION = 2
@@ -62,6 +62,7 @@ TYPED_CONCEPTS = frozenset(CONCEPTS)
 TYPING_FOLD_COUNTS = ("minutes", "words", "questions", "exclaims", "swears", "lines")
 TOKEN = re.compile(r"\S{1,40}")
 STRICTNESS: dict[str, int] = {"raw": 0, "aggregated": 1, "discarded": 2}
+PRUNE_BATCH = 100  # field paths per json_remove call (SQLite caps a function's arguments)
 
 
 def _typing_label(v: Any) -> bool:
@@ -220,12 +221,15 @@ class Store:
 
     def declare(self, sensor: str, retention: Mapping[str, Retention]) -> None:
         """Register the fields a sensor contributes in this run and how long each is kept. Only
-        fields declared in this run are written. A field belongs to one sensor; declaring it from
+        fields declared in this run are written. A field's name is an identifier (FIELD_NAME), so
+        it addresses one key of a bucket's JSON. A field belongs to one sensor; declaring it from
         another sensor is an error. A field's retention only ever tightens (raw, aggregated,
         discarded): a looser declaration keeps the stricter one it had, and a tighter one applies to
         the values already stored too (the next prune removes them from old buckets)."""
         with self.lock:
             for name, ret in retention.items():
+                if not isinstance(name, str) or not FIELD_NAME.fullmatch(name):
+                    raise ValueError(f"{sensor}: field name {name!r} is not a letter or _ then letters, digits, _")
                 if ret not in STRICTNESS:
                     raise ValueError(f"{sensor}.{name}: unknown retention {ret!r}")
                 owner = self._fields.get(name)
@@ -290,20 +294,24 @@ class Store:
     def prune(self, now: float) -> int:
         """Remove aggregated fields (and fields that were aggregated before being discarded) from
         buckets older than the retention window, and sensor text from wakes older than
-        sensor_text_h. Returns the number of buckets pruned."""
-        with self.lock:
+        sensor_text_h. Returns the number of buckets pruned. One transaction: a bucket is marked
+        pruned only once every such field is gone from it."""
+        with self.tx():
             self.db.execute(
                 "UPDATE wakes SET extra = NULL WHERE extra IS NOT NULL AND t < ?", (now - self.sensor_text_s,)
             )
-            agg = [n for n, (_, ret) in self._fields.items() if ret != "raw"]
+            agg = [f'$."{n}"' for n, (_, ret) in self._fields.items() if ret != "raw"]
             if not agg:
                 return 0
-            paths = ", ".join("?" for _ in agg)
-            cur = self.db.execute(
-                f"UPDATE buckets SET data = json_remove(data, {paths}), pruned = 1 WHERE pruned = 0 AND t < ?",
-                (*[f'$."{n}"' for n in agg], now - self.aggregated_s),
-            )
-            return cur.rowcount
+            cutoff = now - self.aggregated_s
+            for i in range(0, len(agg), PRUNE_BATCH):
+                batch = agg[i : i + PRUNE_BATCH]
+                self.db.execute(
+                    f"UPDATE buckets SET data = json_remove(data, {', '.join('?' for _ in batch)}) "
+                    "WHERE pruned = 0 AND t < ?",
+                    (*batch, cutoff),
+                )
+            return self.db.execute("UPDATE buckets SET pruned = 1 WHERE pruned = 0 AND t < ?", (cutoff,)).rowcount
 
     def bucket(self, bucket_id: int) -> dict:
         r = self.q("SELECT * FROM buckets WHERE id = ?", (bucket_id,))[0]

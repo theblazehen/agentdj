@@ -49,6 +49,7 @@ Every line on stdout is one JSON object.
      "running": {"type": "number", "retention": "aggregated"}}}}
    ```
 
+   - A field name is a letter or `_` followed by up to 63 letters, digits or `_`.
    - `type`: `number`, `text` (up to 200 characters) or `map` (an object of names to numbers, such
      as time shares).
    - `retention`: `raw` (kept), `aggregated` (kept for `[retention] aggregated_days`, then only in

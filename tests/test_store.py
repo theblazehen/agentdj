@@ -42,6 +42,20 @@ def test_unknown_retention_rejected(store):
         store.declare("a", {"x": "forever"})
 
 
+def test_field_names_are_identifiers(store):
+    with pytest.raises(ValueError, match="field name"):
+        store.declare("a", {'x"y': "aggregated"})
+    assert store.retention('x"y') is None
+
+
+def test_prune_removes_any_number_of_aggregated_fields(store):
+    names = [f"f{i}" for i in range(1000)]
+    store.declare("many", {**dict.fromkeys(names, "aggregated"), "keep": "raw"})
+    old = store.add_bucket(1.0, 10, None, True, {"many": {**dict.fromkeys(names, 1), "keep": 2}})
+    assert store.prune(now=10 * 86400) == 1
+    assert store.bucket(old)["data"] == {"keep": 2} and store.bucket(old)["pruned"] == 1
+
+
 def test_prune_drops_aggregated_fields_after_the_window_only(store):
     store.declare("w", {"win": "raw", "titles": "aggregated"})
     old = store.add_bucket(1000.0, 10, None, True, {"w": {"win": {"term": 10}, "titles": {"term: vim": 10}}})
@@ -216,6 +230,14 @@ def test_wrongly_typed_builtin_fields_cannot_break_a_summary(store):
     store.add_bucket(20.0, 10, pid, True, {"x": {"tempo": 120, "smile": 0.5}})
     s = summarize(store, store.play(pid), 30.0, "natural")
     assert (s["tempo"], s["hr"], s["smile"], s["phone_apps"]) == (120, None, 0.5, [])
+
+
+def test_keys_without_backspace_still_summarize(store):
+    store.declare("x", {"keys": "raw", "clicks": "raw"})
+    pid = store.start_play(key="T — A", title="T", artist="A", length=100, start=0.0)
+    store.add_bucket(10.0, 60, pid, True, {"x": {"keys": 120, "clicks": 3}})
+    s = summarize(store, store.play(pid), 70.0, "natural")
+    assert (s["kpm"], s["bksp_frac"]) == (120, None)
 
 
 def test_tightened_retention_reaches_buckets_pruned_before(tmp_path):

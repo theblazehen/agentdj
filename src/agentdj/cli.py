@@ -126,6 +126,9 @@ def _wait(c: Client, timeout: float) -> int:
             return 0
 
 
+QUERY_HELP = 'search query, or an 11-character videoId (one starting with "-" goes after "--")'
+
+
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(prog="agentdj", description="agent DJ daemon and its command line")
     ap.add_argument("--socket", help="daemon API socket (default from config)")
@@ -134,7 +137,7 @@ def build_parser() -> argparse.ArgumentParser:
     m = sub.add_parser("mcp", help="run the MCP server on stdio")
     m.add_argument("--claude-channel", action="store_true", help="also push wakes as Claude Code channel events")
     q = sub.add_parser("queue", help="make a song the next track (search query, or an 11-character videoId)")
-    q.add_argument("query")
+    q.add_argument("query", help=QUERY_HELP)
     q.add_argument("--pick", type=int, default=0, help="which search hit to queue")
     q.add_argument("--tag", default="", help="experiment condition label")
     q.add_argument("--why", default="", help="why this song, for the play log")
@@ -148,7 +151,7 @@ def build_parser() -> argparse.ArgumentParser:
         ("similar", "list radio candidates for a song"),
     ):
         x = sub.add_parser(name, help=text)
-        x.add_argument("query")
+        x.add_argument("query", help=QUERY_HELP)
         x.add_argument("--pick", type=int, default=0)
     h = sub.add_parser("history", help="recent track summaries")
     h.add_argument("-n", type=int, default=10)

@@ -100,7 +100,7 @@ class Learner(Protocol):                      # group "agentdj.learners"
 
 v0.1 ships: sensors `input`, `window`, `face`, `mic`, `playback`, `typing`; player `mpv`; catalog
 `ytmusic` (ytmusicapi + yt-dlp); analyzer `essentia` (run as `nice -n 15 python -m
-agentdj.analyzers.essentia ID URL`, result cached by videoId); learner `bandit` (reward, lane
+agentdj.analyzers.essentia --models DIR -- ID URL`, result cached by videoId); learner `bandit` (reward, lane
 Thompson bandit, permutation test). `agentdj_contrib` ships `gaze`, `room`, `phone`, `heartrate`,
 all off by default.
 
@@ -274,8 +274,11 @@ The daemon refines a reported skip with its own commands: `user_skip`, `dislike_
 `agent_skip`; a skip it did not issue is `skipped_via_player_controls`. A command only claims the
 play the player is on at that moment: like, dislike, say, skip and `now` first read the player and
 bring the plays up to date (an entry that started since the last tick becomes the current play),
-so feedback and the skip land on the same, current track. A reported natural end or error wins
-over a command. When no
+so feedback and the skip land on the same, current track. When the player cannot be read, like,
+dislike, skip and `now` are refused and `say` is kept without a track. With nothing playing, like
+and dislike go to the play that ended last (its frozen summary takes the feedback). A command the
+tick has not started within 10 s is cancelled, never applied later. A reported natural end or
+error wins over a command. When no
 report exists (the player restarted), it falls back to the prototype's heuristic (natural when
 within 15 s of the end) and records `end_reliability = "heuristic"`. Imported plays record
 `imported`. The learner scores `agent_skip`, `skipped_via_player_controls` and `error` only through
@@ -295,7 +298,8 @@ Every wake is a row in `wakes`; its id is the cursor.
    every socket call to the daemon. Each `wait` runs on its own thread, so waits never occupy the
    workers other tools use. It returns the wakes since its cursor, or "nothing yet", so client
    tool deadlines never hit. A call cancelled by the client
-   (`notifications/cancelled`) gets no reply and leaves its wakes for the next call. The push
+   (`notifications/cancelled`) gets no reply and leaves its wakes for the next call: the cursor
+   moves only once the reply with the wakes is written. The push
    stream and the wait tool keep separate in-memory cursors that start at the newest wake when the
    server starts.
 

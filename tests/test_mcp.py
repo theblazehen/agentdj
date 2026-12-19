@@ -8,7 +8,8 @@ import time
 
 import pytest
 
-from agentdj.mcp_server import McpServer
+from agentdj import mcp_server
+from agentdj.mcp_server import Call, McpServer
 from tests.conftest import FakePlayer, until
 
 
@@ -202,6 +203,29 @@ def test_cancelled_wait_leaves_its_wakes_for_the_next_call(session):
         s.next(lambda m: m.get("id") == rid, timeout=0.5)  # no reply to a cancelled request
 
 
+def test_a_wait_cancelled_while_its_reply_is_made_keeps_its_wakes(session, monkeypatch):
+    d, s = session()
+    s.start()
+    until(lambda: d.store.q("SELECT 1 FROM wakes WHERE kind = 'stopped'"))
+    until(lambda: "nothing yet" in s.tool("wait", timeout_s=0.2)["text"])
+    s.rid += 1
+    rid = s.rid
+    fmt = mcp_server.fmt_wakes
+
+    def cancelled_meanwhile(wakes):
+        monkeypatch.setattr(mcp_server, "fmt_wakes", fmt)
+        s.send({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": rid}})
+        assert s.server.inflight[rid].cancelled.wait(5)
+        return fmt(wakes)
+
+    monkeypatch.setattr(mcp_server, "fmt_wakes", cancelled_meanwhile)
+    d.store.add_wake(time.time(), "x", "hello", True)
+    s.send({"jsonrpc": "2.0", "id": rid, "method": "tools/call", "params": {"name": "wait", "arguments": {}}})
+    with pytest.raises(queue.Empty):
+        s.next(lambda m: m.get("id") == rid, timeout=1)
+    assert "WAKE x | hello" in s.tool("wait", timeout_s=5)["text"]
+
+
 def test_overlapping_waits_share_one_deadline(session):
     d, s = session()
     until(lambda: d.store.q("SELECT 1 FROM wakes WHERE kind = 'stopped'"))
@@ -210,7 +234,7 @@ def test_overlapping_waits_share_one_deadline(session):
 
     def wait() -> None:
         t0 = time.monotonic()
-        assert "nothing yet" in s.server._wait({"timeout_s": 1}, threading.Event(), time.monotonic())
+        assert "nothing yet" in s.server._wait({"timeout_s": 1}, Call())
         took.append(time.monotonic() - t0)
 
     threads = [threading.Thread(target=wait) for _ in range(2)]

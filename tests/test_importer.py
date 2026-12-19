@@ -106,6 +106,14 @@ def test_import_needs_a_prototype_dir(tmp_path, store):
         import_dir(store, tmp_path, log=lambda m: None)
 
 
+def test_import_never_replaces_a_better_analysis(src, store):
+    store.put_features("XlppZKMYNys", {"bpm": 90.0}, analyzer="essentia", t=1797332000.0)  # older, but a success
+    store.put_features("WMp9pKlguyo", None, error="analyzer exited 1", analyzer="essentia", t=1797339999.0)
+    import_dir(store, src, log=lambda m: None)
+    assert store.features("XlppZKMYNys") == {"bpm": 90.0}  # the imported failure is not taken
+    assert store.features("WMp9pKlguyo")["bpm"] == 100.0  # the imported success replaces a failure
+
+
 def test_imported_summaries_keep_derived_values_only():
     dropped: Counter[str] = Counter()
     leaky = {"minutes": 1, "words": 4, "topic": ["my password is hunter2"], "concepts": {}, "labels": {}}

@@ -137,6 +137,17 @@ class RpcError(Exception):
         self.code = code
 
 
+class Call:
+    """One request being answered: when it arrived, whether the client cancelled it, and what
+    to do once its reply is written (never when it is not) and once it is written or dropped."""
+
+    def __init__(self, received: float | None = None) -> None:
+        self.received = time.monotonic() if received is None else received
+        self.cancelled = threading.Event()
+        self.on_sent: list[Callable[[], None]] = []
+        self.on_done: list[Callable[[], None]] = []
+
+
 class McpServer:
     def __init__(
         self,
@@ -157,7 +168,10 @@ class McpServer:
         self.push_cursor: int | None = start
         self.wait_cursor: int | None = start
         self.wait_lock = threading.Lock()
-        self.inflight: dict[Any, threading.Event] = {}  # request id -> set when the client cancels it
+        # a cancellation and a reply exclude each other: a reply is written only to a call not
+        # cancelled, and its on_sent runs before a cancellation can land
+        self.reply_lock = threading.Lock()
+        self.inflight: dict[Any, Call] = {}  # request id -> the call answering it
         self.waits: list[threading.Thread] = []
 
     # -- transport
@@ -183,18 +197,19 @@ class McpServer:
             if "method" not in msg:
                 continue  # a response to something we never ask
             if "id" in msg:
-                cancelled = self.inflight[msg["id"]] = threading.Event()
+                call = self.inflight[msg["id"]] = Call()
                 if _is_wait(msg):
                     # waits block for minutes: each gets its own thread, timed from receipt, so
                     # overlapping waits never queue for (or occupy) the workers other tools use
-                    t = threading.Thread(target=self._request, args=(msg, cancelled, time.monotonic()), daemon=True)
+                    t = threading.Thread(target=self._request, args=(msg, call), daemon=True)
                     self.waits.append(t)
                     t.start()
                 else:
-                    self.pool.submit(self._request, msg, cancelled, time.monotonic())
+                    self.pool.submit(self._request, msg, call)
             elif msg["method"] == "notifications/cancelled":
-                if ev := self.inflight.get((msg.get("params") or {}).get("requestId")):
-                    ev.set()
+                if call := self.inflight.get((msg.get("params") or {}).get("requestId")):
+                    with self.reply_lock:
+                        call.cancelled.set()
             elif msg["method"] == "notifications/initialized" and not self.started:
                 self.started = True
                 threading.Thread(target=self._push, name="mcp-push", daemon=True).start()
@@ -203,18 +218,24 @@ class McpServer:
         for t in self.waits:
             t.join()
 
-    def _request(self, msg: dict, cancelled: threading.Event, received: float) -> None:
+    def _request(self, msg: dict, call: Call) -> None:
         """Answer one request, unless the client cancelled it meanwhile (no reply is due then)."""
         try:
-            reply: dict[str, Any] = {"result": self.handle(msg["method"], msg.get("params") or {}, cancelled, received)}
-        except RpcError as e:
-            reply = {"error": {"code": e.code, "message": str(e)}}
-        except Exception as e:
-            reply = {"error": {"code": -32603, "message": f"{type(e).__name__}: {e}"}}
+            try:
+                reply: dict[str, Any] = {"result": self.handle(msg["method"], msg.get("params") or {}, call)}
+            except RpcError as e:
+                reply = {"error": {"code": e.code, "message": str(e)}}
+            except Exception as e:
+                reply = {"error": {"code": -32603, "message": f"{type(e).__name__}: {e}"}}
+            with self.reply_lock:
+                if not call.cancelled.is_set():
+                    self.send({"jsonrpc": "2.0", "id": msg["id"], **reply})
+                    for f in call.on_sent:
+                        f()
         finally:
             self.inflight.pop(msg["id"], None)
-        if not cancelled.is_set():
-            self.send({"jsonrpc": "2.0", "id": msg["id"], **reply})
+            for f in call.on_done:
+                f()
 
     # -- daemon access
 
@@ -251,9 +272,7 @@ class McpServer:
 
     # -- MCP methods
 
-    def handle(
-        self, method: str, params: dict, cancelled: threading.Event | None = None, received: float | None = None
-    ) -> Any:
+    def handle(self, method: str, params: dict, call: Call) -> Any:
         if method == "initialize":
             want = params.get("protocolVersion")
             caps: dict[str, Any] = {"tools": {}, "resources": {}}
@@ -270,12 +289,7 @@ class McpServer:
         if method == "tools/list":
             return {"tools": TOOLS}
         if method == "tools/call":
-            return self.call_tool(
-                params.get("name", ""),
-                params.get("arguments") or {},
-                cancelled or threading.Event(),
-                time.monotonic() if received is None else received,
-            )
+            return self.call_tool(params.get("name", ""), params.get("arguments") or {}, call)
         if method == "resources/list":
             return {"resources": RESOURCES}
         if method == "resources/templates/list":
@@ -296,7 +310,7 @@ class McpServer:
             raise RpcError(-32603, str(e)) from e
         return {"contents": [{"uri": uri, "mimeType": mime, "text": text}]}
 
-    def call_tool(self, name: str, args: dict, cancelled: threading.Event, received: float | None = None) -> dict:
+    def call_tool(self, name: str, args: dict, call: Call) -> dict:
         tools: dict[str, Callable[[dict], str]] = {
             "status": lambda a: fmt_status(self.call("status", n=a.get("n", 3))),
             "queue": lambda a: fmt_queue(
@@ -312,7 +326,7 @@ class McpServer:
             "skip": lambda a: fmt_skip(self.call("skip", timeout=70, by="listener" if a.get("listener") else "agent")),
             "pause": lambda a: (self.call("pause"), "pause toggled")[1],
             "volume": lambda a: (self.call("volume", delta=int(a["delta"])), f"volume {int(a['delta']):+d}")[1],
-            "wait": lambda a: self._wait(a, cancelled, time.monotonic() if received is None else received),
+            "wait": lambda a: self._wait(a, call),
         }
         if name not in tools:
             raise RpcError(-32602, f"unknown tool: {name}")
@@ -330,33 +344,39 @@ class McpServer:
         res = self.call("feedback", kind=kind, **params)
         return f"{kind} recorded on {res.get('track') or 'nothing playing'}"
 
-    def _wait(self, a: dict, cancelled: threading.Event, received: float) -> str:
+    def _wait(self, a: dict, call: Call) -> str:
         """Wakes since this server's wait cursor, within one deadline (at most 290 s) counted from
         when the call arrived, which also covers waiting for an earlier wait call to finish and
-        bounds every daemon call. The cursor moves only when wakes are returned to a call that was
-        not cancelled."""
+        bounds every daemon call. Wakes found move the cursor only once the reply carrying them is
+        written (call.on_sent), and the next wait call starts only after that, so a wake is neither
+        lost to a cancelled call nor returned twice."""
         block = max(0.0, min(float(a.get("timeout_s", WAIT_MAX_S)), WAIT_MAX_S))
-        deadline = received + block
+        deadline = call.received + block
         if not self.wait_lock.acquire(timeout=max(deadline - time.monotonic(), 0.001)):
             return f"nothing yet (another wait call was running for {block:.0f}s); call wait again"
+        handed_on = False
         try:
-            while not cancelled.is_set():
+            while not call.cancelled.is_set():
                 remaining = deadline - time.monotonic()
                 # the daemon answers within `left`; the socket gives it until the deadline
                 left = max(0.0, min(remaining - WAIT_GRACE_S, WAIT_SLICE_S))
                 res = self.call("wait", timeout=max(remaining, WAIT_GRACE_S), after=self.wait_cursor, block_s=left)
-                if cancelled.is_set():
+                if call.cancelled.is_set():
                     break
                 if res["wakes"]:
-                    self.wait_cursor = res["cursor"]
-                    return fmt_wakes(res["wakes"])
+                    text = fmt_wakes(res["wakes"])
+                    call.on_sent.append(lambda c=res["cursor"]: setattr(self, "wait_cursor", c))
+                    call.on_done.append(self.wait_lock.release)
+                    handed_on = True
+                    return text
                 if self.wait_cursor is None:
                     self.wait_cursor = res["cursor"]
                 if time.monotonic() >= deadline - WAIT_GRACE_S:
-                    return f"nothing yet (no wake within {time.monotonic() - received:.0f}s); call wait again"
+                    return f"nothing yet (no wake within {time.monotonic() - call.received:.0f}s); call wait again"
             return "cancelled"
         finally:
-            self.wait_lock.release()
+            if not handed_on:
+                self.wait_lock.release()
 
 
 def _is_wait(msg: dict) -> bool:

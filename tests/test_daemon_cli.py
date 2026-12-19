@@ -317,7 +317,11 @@ def test_natural_end_with_nothing_ahead_closes_the_play(make_daemon, capsys):
     until(lambda: wakes(d, "stopped")[-1:] == ["playback stopped after Voodoo People — The Prodigy; nothing queued."])
     d.bucket(time.time())
     assert d.store.last_bucket()["play_id"] is None  # idle time belongs to no play
-    assert cli.main(["--socket", d.cfg["daemon"]["socket"], "like"]) == 1  # nothing playing
+    assert cli.main(["--socket", d.cfg["daemon"]["socket"], "like"]) == 0  # on the track that just ended
+    (p,) = d.store.plays()
+    assert d.store.feedback_for(p["id"]) == ["like"] and p["feedback"] == ["like"]
+    until(lambda: wakes(d, "feedback"))
+    assert wakes(d, "feedback")[0].startswith("you: like on Voodoo People — The Prodigy")
     assert "stopped after Voodoo People" in run(d, capsys, "status")[1]
 
 
@@ -544,3 +548,107 @@ def test_failed_analysis_is_cached_and_logged_not_retried_on_every_load(make_dae
     assert d.store.features("aaaaaaaaaa1") == {"error": "analyzer exited 3: "}
     assert any("analyze aaaaaaaaaa1: analyzer exited 3" in m for m in logs)
     assert d._analyze("aaaaaaaaaa1") == {"error": "analyzer exited 3: "} and not d.analyzing
+
+
+def test_like_before_anything_played_is_refused_plainly(make_daemon, capsys):
+    d = make_daemon()
+    capsys.readouterr()
+    assert cli.main(["--socket", d.cfg["daemon"]["socket"], "like"]) == 1
+    assert (
+        capsys.readouterr().err
+        == "agentdj: like: nothing is playing, and nothing has played since the daemon started\n"
+    )
+
+
+def test_an_entry_playing_before_its_title_shows_is_not_loaded_again(make_daemon):
+    player, catalog = FakePlayer(), FakeCatalog(TRACKS)
+    player.untitled.add("fake://aaaaaaaaaa1")
+    d, tick = manual(make_daemon, player=player, catalog=catalog)
+    d.store.set_pick(Pick.from_track(TRACKS[0]).as_dict())
+    tick()  # loaded; the idle player starts it at once
+    tick()
+    tick()
+    assert catalog.resolved == ["aaaaaaaaaa1"] and [u for u, _ in player.entries] == ["fake://aaaaaaaaaa1"]
+    player.untitled.clear()
+    tick()
+    assert d.cur["key"] == "Voodoo People — The Prodigy" and d.store.pick() is None
+
+
+def test_a_stale_entry_that_starts_while_it_is_resolved_again_is_not_loaded_twice(make_daemon):
+    player, catalog = FakePlayer(), GatedCatalog(TRACKS)
+    catalog.gate.set()
+    d, tick = manual(make_daemon, player=player, catalog=catalog)
+    d.store.set_pick(Pick.from_track(TRACKS[0]).as_dict())
+    tick()
+    tick()
+    d.store.set_pick(Pick.from_track(TRACKS[3]).as_dict())
+    tick()
+    assert player.state().ahead == ("fake://ddddddddd-4",)
+    d.store.clear_pick(d.store.pick())  # Opus is now an entry ahead like a fallback
+    meta = {k: v for k, v in d.store.loaded()["fake://ddddddddd-4"].items() if k != "loaded_at"}
+    d.store.set_loaded("fake://ddddddddd-4", meta, time.time() - 5 * 3600)
+    catalog.gate.clear()
+    d.tick(time.time())  # resolving Opus again, held at the gate
+    assert d.resolving.is_set()
+    player.finish()  # meanwhile Voodoo People ends and Opus starts
+    catalog.gate.set()
+    until(lambda: not d.resolving.is_set())
+    assert catalog.resolved.count("ddddddddd-4") == 2
+    assert player.state().current == "fake://ddddddddd-4" and player.state().ahead == ()
+
+
+def test_commands_needing_the_current_track_are_refused_while_the_player_cannot_be_read(make_daemon):
+    player = FakePlayer()
+    d, tick = manual(make_daemon, player=player)
+    d.store.set_pick(Pick.from_track(TRACKS[0]).as_dict())
+    tick()
+    tick()
+    player.fail = True
+    for name, params in (("like", {}), ("dislike", {"skip": True}), ("skip", {})):
+        with pytest.raises(ValueError, match="the player cannot be read"):
+            d._apply(_Cmd(name, params), time.time())
+    assert d._apply(_Cmd("say", {"text": "more bass"}), time.time())["track"] is None
+    assert [(r["kind"], r["play_id"]) for r in d.store.q("SELECT kind, play_id FROM feedback")] == [("say", None)]
+
+
+def test_a_command_the_tick_did_not_start_in_time_never_runs(make_daemon):
+    player = FakePlayer()
+    d, tick = manual(make_daemon, player=player)
+    d.store.set_pick(Pick.from_track(TRACKS[0]).as_dict())
+    tick()
+    tick()
+    with pytest.raises(TimeoutError, match="not applied"):
+        d.command("pause", timeout=0.05)
+    tick()
+    assert not player.paused
+
+
+def test_feedback_wakes_go_out_even_when_planning_ahead_fails(make_daemon, monkeypatch):
+    player = FakePlayer()
+    d, tick = manual(make_daemon, player=player)
+    d.store.set_pick(Pick.from_track(TRACKS[0]).as_dict())
+    tick()
+    tick()
+    player.pos = 75
+    d._apply(_Cmd("like", {}), time.time())
+
+    def boom(*a):
+        raise OSError("mpv socket: timed out")
+
+    monkeypatch.setattr(d, "_keep_ahead", boom)
+    tick()
+    assert wakes(d, "feedback") == ["you: like on Voodoo People — The Prodigy at 1:15"]
+
+
+def test_cached_features_are_described_in_words_without_an_analyzer(make_daemon):
+    d = make_daemon(serve=False)
+    text = d._describe({"aggressive": 0.1, "relaxed": 0.8, "bpm": 92.0, "genres": [["Electronic---Ambient", 0.6]]})
+    assert text.startswith("music: ") and "relaxed 0.8" in text and "Ambient 0.6" in text and "{" not in text
+    assert d._describe(None) == "music: not analysed"
+
+
+def test_a_video_id_starting_with_a_hyphen_is_queued_after_double_dash(make_daemon, capsys):
+    catalog = FakeCatalog([*TRACKS, Track("-eeeeeeeee5", "Hyphen", ("Dash",), 100.0)])
+    d = make_daemon(catalog=catalog)
+    code, out = run(d, capsys, "queue", "--", "-eeeeeeeee5")
+    assert code == 0 and "queued next: Hyphen — Dash" in out

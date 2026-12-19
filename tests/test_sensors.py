@@ -6,6 +6,7 @@ import time
 
 import numpy as np
 
+from agentdj.analyzers.essentia import EssentiaAnalyzer, parse_args
 from agentdj.plugins import Bus, SensorContext, TypingTap
 from agentdj.sensors.face import FaceSensor, bob_score
 from agentdj.sensors.input import EV_FMT, EV_KEY, EV_REL, InputSensor, devices
@@ -217,3 +218,23 @@ def test_gaze_ridge_and_screen_shares():
         {"DP-1": 0.67, "off-screen": 0.33},
         {"kitty": 0.33},
     )
+
+
+def test_a_failing_bus_subscriber_is_logged_once_and_stops_nothing():
+    logs, got = [], []
+    bus = Bus(log=logs.append)
+
+    def broken(*a):
+        raise ValueError("bad frame")
+
+    bus.subscribe("face.frame", broken)
+    bus.subscribe("face.frame", got.append)
+    bus.publish("face.frame", 1)
+    bus.publish("face.frame", 2)
+    assert got == [1, 2] and len(logs) == 1 and "ValueError: bad frame" in logs[0]
+
+
+def test_analyzer_takes_video_ids_starting_with_a_hyphen():
+    argv = EssentiaAnalyzer({"models": "/m"}).argv("-xyzxyzxyz1", "https://a/b")
+    a = parse_args(argv[argv.index("agentdj.analyzers.essentia") + 1 :])
+    assert (a.video_id, a.url, a.models) == ("-xyzxyzxyz1", "https://a/b", "/m")

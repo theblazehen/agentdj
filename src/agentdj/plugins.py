@@ -6,6 +6,7 @@ TOML table: ``cls(config)``.
 
 from __future__ import annotations
 
+import re
 import threading
 import time
 from collections import defaultdict
@@ -26,6 +27,9 @@ GROUPS = {
     "analyzer": "agentdj.analyzers",
     "learner": "agentdj.learners",
 }
+
+# a sensor field's name: also how the store addresses it inside a bucket's JSON
+FIELD_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,63}")
 
 
 def load_plugin(kind: str, name: str) -> type:
@@ -88,11 +92,14 @@ class Poll:
 
 class Bus:
     """In-process publish/subscribe between sensors (keys, clicks, camera frames). Nothing that
-    goes over the bus is stored."""
+    goes over the bus is stored. A subscriber that raises is logged (once per subscriber and
+    error type) and does not stop the publisher or the other subscribers."""
 
-    def __init__(self) -> None:
+    def __init__(self, log: Callable[[str], None] = lambda m: None) -> None:
         self._subs: dict[str, list[Callable[..., None]]] = defaultdict(list)
         self._lock = threading.Lock()
+        self._log = log
+        self._failed: set[tuple[int, type]] = set()
 
     def subscribe(self, topic: str, fn: Callable[..., None]) -> None:
         with self._lock:
@@ -102,7 +109,12 @@ class Bus:
         with self._lock:
             subs = list(self._subs.get(topic, ()))
         for fn in subs:
-            fn(*args)
+            try:
+                fn(*args)
+            except Exception as e:
+                if (id(fn), type(e)) not in self._failed:
+                    self._failed.add((id(fn), type(e)))
+                    self._log(f"bus {topic}: subscriber {getattr(fn, '__qualname__', fn)}: {type(e).__name__}: {e}")
 
 
 class TypingTap:

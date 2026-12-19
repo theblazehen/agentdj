@@ -150,6 +150,11 @@ def test_crash_that_leaves_a_child_holding_stdout_still_restarts(env, tmp_path):
         ('say({"hello": {"name": "demo", "fields": {"temp": {"type": "number", "retention": "forever"}}}})', "needs a"),
         ('print("hello there", flush=True)', "not JSON"),
         ('say({"hello": {"name": "demo", "fields": {"tempo": {"type": "text", "retention": "raw"}}}})', "built-in"),
+        (
+            'say({"hello": {"name": "demo", "fields": {"temp": {"type": "number", "retention": "raw"}, '
+            '\'a"b\': {"type": "number", "retention": "aggregated"}}}})',
+            "field name 'a\"b' must be",
+        ),
         ("sys.exit(0)", "printed no hello line"),
     ],
 )
@@ -166,6 +171,29 @@ def test_hello_cannot_take_a_field_another_sensor_owns(env):
     s = make(f"say({HELLO!r})\ntime.sleep(30)\n", backoff_s=5)
     until(lambda: logged(logs, "hello rejected", "already declared by input"))
     assert s.retention == {}
+
+
+def test_numbers_a_float_cannot_hold_are_rejected_and_the_stream_goes_on(env):
+    _, logs, make = env
+    s = make(
+        f"say({HELLO!r})\n"
+        "print('{\"fields\": {\"temp\": 1' + '0' * 320 + '}}', flush=True)\n"
+        "say({'fields': {'temp': 5}})\n"
+        "time.sleep(30)\n"
+    )
+    until(lambda: s.readings.get("temp"))
+    assert s.take() == {"temp": 5.0} and s.starts == 1
+    assert logged(logs, "'temp': not a number")
+
+
+def test_a_process_started_as_the_sensor_stops_is_killed_at_once(env, tmp_path):
+    store, logs, _ = env
+    s = ExecSensor("demo", {"command": script(tmp_path, f"say({HELLO!r})\ntime.sleep(30)\n"), "nice": 0})
+    s.ctx = SensorContext(Bus(), TypingTap(), lambda *a: None, store.calib, logs.append, store.declare)
+    s.stopping.set()  # stop() ran between the start of the process and its publication
+    t0 = time.monotonic()
+    assert s._run_once() is False
+    assert time.monotonic() - t0 < 4 and s.proc is None and s.starts == 1
 
 
 def test_silent_process_never_stalls_the_tick_and_is_killed(env):

@@ -108,6 +108,7 @@ class FaceSensor(BaseSensor):
         self.absent_since: float | None = None
         self.eyes_closed = False
         self.nose: deque[tuple[float, float]] = deque(maxlen=self.fps * 8)
+        self.proc: subprocess.Popen | None = None  # the webcam stream
         self._reset()
 
     def _reset(self) -> None:
@@ -180,6 +181,16 @@ class FaceSensor(BaseSensor):
             wrists = [w for w in (15, 16) if lm[w].visibility > 0.3]
             self.hand_face += any(np.linalg.norm(px(w) - px(0)) < 0.6 * sw for w in wrists)
 
+    def _run_guarded(self) -> None:
+        """However the loop ends, the webcam is released and the camera no longer counts as
+        working, so presence is not read from a stale frame."""
+        try:
+            super()._run_guarded()
+        finally:
+            self.ok = False
+            if self.proc is not None:
+                self.proc.kill()
+
     def run(self) -> None:
         import_mediapipe_tasks()
         import mediapipe as mp
@@ -230,7 +241,7 @@ class FaceSensor(BaseSensor):
         size, every = self.W * self.H * 3, max(1, self.cam_fps // self.fps)
         bus = self.ctx.bus if self.ctx else None
         while not self.stopping.is_set():
-            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE)
+            proc = self.proc = subprocess.Popen(cmd, stdout=subprocess.PIPE)
             assert proc.stdout is not None
             k = 0
             while not self.stopping.is_set() and len(buf := proc.stdout.read(size)) == size:

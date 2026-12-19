@@ -31,7 +31,7 @@ import time
 from collections.abc import Mapping
 from typing import IO, Any
 
-from agentdj.plugins import Candidate, Poll, Retention, SensorContext
+from agentdj.plugins import FIELD_NAME, Candidate, Poll, Retention, SensorContext
 from agentdj.summary import FIELD_TYPES
 
 TYPES = ("number", "text", "map")
@@ -71,6 +71,8 @@ def parse_hello(line: bytes | str) -> tuple[str, dict[str, tuple[str, Retention]
         raise HelloError('first line must be {"hello": {"name": ..., "fields": {...}}}')
     fields: dict[str, tuple[str, Retention]] = {}
     for f, spec in h["fields"].items():
+        if not FIELD_NAME.fullmatch(f):
+            raise HelloError(f"field name {f!r} must be a letter or _ followed by up to 63 letters, digits or _")
         if not isinstance(spec, dict) or spec.get("type") not in TYPES or spec.get("retention") not in RETENTIONS:
             raise HelloError(f"field {f!r} needs a type (number|text|map) and a retention (raw|aggregated|discarded)")
         if (builtin := FIELD_TYPES.get(f)) is not None and builtin != spec["type"]:
@@ -80,7 +82,13 @@ def parse_hello(line: bytes | str) -> tuple[str, dict[str, tuple[str, Retention]
 
 
 def _number(v: Any) -> bool:
-    return isinstance(v, int | float) and not isinstance(v, bool) and math.isfinite(v)
+    """A finite number a float can hold (a JSON integer may have hundreds of digits)."""
+    if not isinstance(v, int | float) or isinstance(v, bool):
+        return False
+    try:
+        return math.isfinite(v)
+    except OverflowError:
+        return False
 
 
 def valid(kind: str, v: Any) -> bool:
@@ -179,7 +187,11 @@ class ExecSensor:
         delay = self.backoff_s
         while not self.stopping.is_set():
             t0 = time.monotonic()
-            ok = self._run_once()
+            try:
+                ok = self._run_once()
+            except Exception as e:  # a protocol failure this module did not foresee: back off and restart
+                self.log(f"{type(e).__name__}: {e}")
+                ok = False
             if self.stopping.is_set():
                 return
             ran = time.monotonic() - t0
@@ -210,13 +222,20 @@ class ExecSensor:
             self.log(f"cannot start {self.argv[-1] if self.argv[0] == 'nice' else self.argv[0]}: {e}")
             return False
         self.starts += 1
-        with self.lock:
-            self.proc = proc
         assert proc.stdout is not None and proc.stderr is not None
-        threading.Thread(target=self._stderr, args=(proc.stderr,), daemon=True).start()
-        # the process is watched apart from its stdout: once it exits, what it left running in its
-        # group (which may hold stdout open) is killed, so the read below reaches EOF
+        # the process is watched apart from its stdout: once it exits it is reaped, and what it left
+        # running in its group (which may hold stdout open) is killed, so the read below reaches EOF
         threading.Thread(target=self._watch, args=(proc,), daemon=True).start()
+        with self.lock:
+            stopping = self.stopping.is_set()  # stop() sets the flag, then reads self.proc under the lock
+            if not stopping:
+                self.proc = proc
+        if stopping:
+            self._kill(proc)
+            proc.stdout.close()
+            proc.stderr.close()
+            return False
+        threading.Thread(target=self._stderr, args=(proc.stderr,), daemon=True).start()
         hello = threading.Event()
         timers = [threading.Timer(self.hello_timeout_s, lambda: hello.is_set() or self._kill(proc, "sent no hello"))]
         if self.mode == "poll":

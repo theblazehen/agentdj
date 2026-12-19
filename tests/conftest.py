@@ -33,6 +33,7 @@ class FakePlayer:
         self.ended: list[Ended] = []
         self.fail = False
         self.unplayable: set[str] = set()  # entries that end in an error as soon as they start
+        self.untitled: set[str] = set()  # entries whose title the player does not show yet
 
     def start(self) -> None:
         if self.fail:
@@ -48,6 +49,7 @@ class FakePlayer:
             return PlayerState("stopped", None, 0.0, 0.0, None, ())
         url, title = self.entries[self.cur]
         ahead = tuple(u for u, _ in self.entries[self.cur + 1 :])
+        title = None if url in self.untitled else title
         return PlayerState("paused" if self.paused else "playing", title, self.pos, self.length, url, ahead)
 
     def load_next(self, url: str, title: str) -> None:
