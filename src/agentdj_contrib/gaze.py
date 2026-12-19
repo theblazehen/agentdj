@@ -157,7 +157,8 @@ class GazeSensor(BaseSensor):
 
         gy, gp = (angle(o) for o in self.sess.run(None, {"input": img}))
         eyes = [bs[f"eyeLook{d}{s}"] for d in ("In", "Out", "Up", "Down") for s in ("Left", "Right")]
-        feat = [gy, gp, *head, *iris(468, 33, 133, 159, 145), *iris(473, 362, 263, 386, 374), *eyes]
+        # plain floats: landmarks and head pose arrive as NumPy float32, which JSON cannot store
+        feat = [float(v) for v in (gy, gp, *head, *iris(468, 33, 133, 159, 145), *iris(473, 362, 263, 386, 374), *eyes)]
         pred = self.ridge.predict(feat)
         with self.lock:
             self.hist.append((now, feat))
@@ -180,7 +181,7 @@ class GazeSensor(BaseSensor):
             for t in clicks:
                 ht, feat = min(hist, key=lambda h: abs(h[0] - t))
                 if abs(ht - t) < 0.5:
-                    s = {"t": round(time.time()), "f": [round(v, 4) for v in feat], "x": cur["x"], "y": cur["y"]}
+                    s = {"t": round(time.time()), "f": [round(float(v), 4) for v in feat], "x": cur["x"], "y": cur["y"]}
                     if self.ctx:
                         self.ctx.record("calib.gaze", s)
                     if self.ridge.add(s):

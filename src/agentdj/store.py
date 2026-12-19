@@ -64,6 +64,20 @@ TOKEN = re.compile(r"\S{1,40}")
 STRICTNESS: dict[str, int] = {"raw": 0, "aggregated": 1, "discarded": 2}
 
 
+def _typing_label(v: Any) -> bool:
+    """not a typing label"""
+    return isinstance(v, str) and v in TYPED_LABELS
+
+
+def _typing_concepts(v: Any) -> bool:
+    """not a list of typing concept names"""
+    return isinstance(v, list) and all(isinstance(c, str) and c in TYPED_CONCEPTS for c in v)
+
+
+# bucket fields whose values are checked before they are written, live or imported
+FIELD_CHECKS: dict[str, Callable[[Any], bool]] = {"typed": _typing_label, "typed_mood": _typing_concepts}
+
+
 def _number(v: Any) -> bool:
     return isinstance(v, int | float) and not isinstance(v, bool)
 
@@ -208,7 +222,8 @@ class Store:
         """Register the fields a sensor contributes in this run and how long each is kept. Only
         fields declared in this run are written. A field belongs to one sensor; declaring it from
         another sensor is an error. A field's retention only ever tightens (raw, aggregated,
-        discarded): a looser declaration keeps the stricter one it had."""
+        discarded): a looser declaration keeps the stricter one it had, and a tighter one applies to
+        the values already stored too (the next prune removes them from old buckets)."""
         with self.lock:
             for name, ret in retention.items():
                 if ret not in STRICTNESS:
@@ -219,9 +234,19 @@ class Store:
                 if owner and STRICTNESS[owner[1]] > STRICTNESS[ret]:
                     self.log(f"store: {sensor}.{name} declared {ret}; keeping {owner[1]} as declared before")
                     ret = owner[1]  # type: ignore[assignment]
+                elif owner and owner[1] == "raw" and ret != "raw":
+                    # tightened: buckets already pruned still hold the raw values; prune them again
+                    self.db.execute(
+                        "UPDATE buckets SET pruned = 0 WHERE pruned = 1 AND json_type(data, ?) IS NOT NULL",
+                        (f'$."{name}"',),
+                    )
                 self.db.execute("INSERT OR REPLACE INTO fields VALUES (?, ?, ?)", (name, sensor, ret))
                 self._fields[name] = (sensor, ret)
                 self._allowed[name] = sensor
+
+    def fields(self) -> dict[str, tuple[str, Retention]]:
+        """Every field ever declared: name -> (sensor, retention)."""
+        return dict(self._fields)  # type: ignore[arg-type]
 
     def retention(self, name: str) -> Retention | None:
         f = self._fields.get(name)
@@ -229,17 +254,27 @@ class Store:
 
     def filter_fields(self, sensor: str, values: Mapping[str, Any]) -> dict[str, Any]:
         """The fields of one sensor's contribution that may be written: declared by that sensor in
-        this run, as raw or aggregated. Everything else is dropped (undeclared ones are logged once)."""
+        this run, as raw or aggregated, with a value its field check accepts (FIELD_CHECKS: the
+        typing fields hold only labels and concept names). Everything else is dropped; undeclared
+        fields and rejected values are logged once, without the value."""
         out = {}
         for k, v in values.items():
             if self._allowed.get(k) != sensor:
-                if (sensor, k) not in self._warned:
-                    self._warned.add((sensor, k))
-                    self.log(f"store: dropping undeclared field {k!r} from {sensor}")
+                self._warn_once(sensor, k, f"store: dropping undeclared field {k!r} from {sensor}")
+                continue
+            if (check := FIELD_CHECKS.get(k)) and v is not None and not check(v):
+                self._warn_once(
+                    sensor, f"value:{k}", f"store: dropping a value of {k!r} from {sensor}: {check.__doc__}"
+                )
                 continue
             if self._fields[k][1] != "discarded":
                 out[k] = v
         return out
+
+    def _warn_once(self, sensor: str, key: str, msg: str) -> None:
+        if (sensor, key) not in self._warned:
+            self._warned.add((sensor, key))
+            self.log(msg)
 
     def add_bucket(
         self, t: float, dur: float, play_id: int | None, playing: bool, contributions: Mapping[str, Mapping[str, Any]]

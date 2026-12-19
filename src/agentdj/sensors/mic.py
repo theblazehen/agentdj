@@ -10,7 +10,7 @@ from collections import Counter
 from collections.abc import Mapping
 from typing import Any
 
-from agentdj.models import model_path
+from agentdj.models import import_mediapipe_tasks, model_path
 from agentdj.plugins import BaseSensor, Retention
 
 RATE = 16000
@@ -68,6 +68,7 @@ class MicSensor(BaseSensor):
                 self.top[max(scores, key=lambda k: scores[k])] += 1
 
     def run(self) -> None:
+        import_mediapipe_tasks()
         import numpy as np
         from mediapipe.tasks.python import BaseOptions
         from mediapipe.tasks.python import audio as mpa

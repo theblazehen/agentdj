@@ -111,6 +111,14 @@ History from the `~/Projects/dj` prototype can be imported once (its files are o
 agentdj import ~/Projects/dj/data
 ```
 
+The prototype counted keys/min wrongly until 2026-12-15 14:04 (local time). For its rewards on
+imported plays, leave those values out of the learner's keys/min:
+
+```toml
+[learner.bandit]
+kpm_valid_after = 1797336240  # date -d '2026-12-15 14:04' +%s, in the prototype's time zone
+```
+
 ## Use the CLI
 
 ```sh

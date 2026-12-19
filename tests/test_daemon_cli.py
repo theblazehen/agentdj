@@ -7,10 +7,12 @@ import time
 import pytest
 
 from agentdj import cli
+from agentdj import summary as summ
 from agentdj.api import ApiError, ApiServer
-from agentdj.daemon import Daemon
+from agentdj.daemon import Daemon, _Cmd
 from agentdj.learners.bandit import BanditLearner
 from agentdj.plugins import Track
+from agentdj.queue import Pick
 from agentdj.store import Store
 from tests.conftest import TRACKS, FakeCatalog, FakePlayer, FakeSensor, until
 
@@ -101,7 +103,7 @@ def test_stopped_and_load_failed_wakes(make_daemon, capsys):
     run(d, capsys, "queue", "teardrop massive")
     _, out = run(d, capsys, "wait", "--timeout", "5")
     assert "WAKE load_failed | couldn't load Teardrop — Massive Attack: RuntimeError: Video unavailable." in out
-    assert "Teardrop — Massive Attack" in d.failed
+    assert "ccccccccc_3" in d.failed
     run(d, capsys, "queue", "voodoo prodigy")
     until(lambda: d.cur)
     run(d, capsys, "wait", "--timeout", "0")
@@ -329,7 +331,7 @@ def test_entry_the_player_cannot_play_fails_once(make_daemon, capsys):
     assert wakes(d, "load_failed") == [
         "couldn't load Teardrop — Massive Attack: the player could not play it (error). Queue something else."
     ]
-    assert catalog.resolved.count("ccccccccc_3") == 1 and "Teardrop — Massive Attack" in d.failed
+    assert catalog.resolved.count("ccccccccc_3") == 1 and "ccccccccc_3" in d.failed
     assert d.store.q("SELECT COUNT(*) AS n FROM plays")[0]["n"] == 0
 
 
@@ -380,7 +382,7 @@ def test_now_plays_the_latest_pick_once_it_has_loaded(make_daemon, capsys):
     until(lambda: d.cur and d.cur["key"] == "Opus — Eric Prydz")
     catalog.bad.add("aaaaaaaaaa1")
     run(d, capsys, "queue", "voodoo prodigy")
-    until(lambda: "Voodoo People — The Prodigy" in d.failed)
+    until(lambda: "aaaaaaaaaa1" in d.failed)
     with pytest.raises(LookupError, match="could not be loaded"):
         d.api_skip("agent")
     assert d.cur["key"] == "Opus — Eric Prydz"
@@ -445,3 +447,100 @@ def test_held_skip_is_dropped_when_the_track_ends_first(make_daemon, capsys):
     time.sleep(0.2)
     assert d.cur["key"] == "Opus — Eric Prydz" and player.state().title == "Opus — Eric Prydz"  # not skipped
     assert d.store.plays()[0]["ended"] == "natural"
+
+
+def manual(make_daemon, **kw):
+    """A daemon whose ticks the test runs itself."""
+    d = make_daemon(serve=False, overrides={"daemon": {"tick_s": 3600}}, **kw)
+
+    def tick():
+        d.tick(time.time())
+        until(lambda: not d.resolving.is_set())
+
+    return d, tick
+
+
+def test_commands_act_on_the_entry_the_player_moved_to_since_the_last_tick(make_daemon):
+    player = FakePlayer()
+    d, tick = manual(make_daemon, player=player)
+    d.store.set_pick(Pick.from_track(TRACKS[0]).as_dict())
+    tick()
+    tick()
+    voodoo = d.cur["id"]
+    d.store.set_pick(Pick.from_track(TRACKS[2]).as_dict())
+    tick()
+    assert player.state().ahead == ("fake://ccccccccc_3",)
+    player.finish()  # Voodoo People ends and Teardrop starts between two ticks
+    res = d._apply(_Cmd("dislike", {"skip": True}), time.time())
+    assert res["track"] == "Teardrop — Massive Attack" and res["skipped"]
+    teardrop = d.cur["id"]
+    assert teardrop != voodoo and d.store.feedback_for(teardrop) == ["dislike"]
+    assert d.store.feedback_for(voodoo) == [] and d.store.plays()[0]["ended"] == "natural"
+
+
+def test_a_deferred_now_does_not_skip_the_pick_once_it_plays(make_daemon):
+    player = FakePlayer()
+    d, tick = manual(make_daemon, player=player)
+    d.store.set_pick(Pick.from_track(TRACKS[0]).as_dict())
+    tick()
+    tick()
+    d.store.set_pick(Pick.from_track(TRACKS[2]).as_dict())
+    tick()
+    player.finish()  # the pick starts between `now` finding it ahead and the command running
+    res = d._apply(_Cmd("now", {"video_id": "ccccccccc_3"}), time.time())
+    assert res["skipped"] is False and player.state().title == "Teardrop — Massive Attack"
+
+
+def test_a_load_finishing_mid_tick_is_not_planned_again(make_daemon):
+    player, catalog = FakePlayer(), FakeCatalog(TRACKS)
+    player.unplayable.add("fake://ccccccccc_3")
+    d, tick = manual(make_daemon, player=player, catalog=catalog)
+    gen = d.load_gen
+    st = player.state()  # read before the load below finished
+    d.store.set_pick(Pick.from_track(TRACKS[2]).as_dict())
+    d._start_load(Pick.from_track(TRACKS[2]), d.store.pick())
+    until(lambda: not d.resolving.is_set())
+    d._keep_ahead(st, d.store.pick(), Pick.from_track(TRACKS[2]), time.time(), gen)
+    assert not d.resolving.is_set() and catalog.resolved == ["ccccccccc_3"]
+    tick()
+    assert catalog.resolved == ["ccccccccc_3"] and "ccccccccc_3" in d.failed
+
+
+def test_a_summary_that_fails_does_not_hold_up_playback(make_daemon, capsys, monkeypatch):
+    player = FakePlayer()
+    d = make_daemon(player=player)
+    run(d, capsys, "queue", "voodoo prodigy")
+    until(lambda: d.cur)
+
+    def boom(*a, **kw):
+        raise TypeError("a plugin value of the wrong type")
+
+    monkeypatch.setattr(summ, "summarize", boom)
+    run(d, capsys, "queue", "opus prydz")
+    until(lambda: player.state().ahead)
+    player.finish()
+    until(lambda: d.cur and d.cur["key"] == "Opus — Eric Prydz")
+    (p,) = d.store.plays()
+    assert (p["title"], p["ended"], p["heard"] is not None) == ("Voodoo People", "natural", True)
+
+
+def test_failed_analysis_is_cached_and_logged_not_retried_on_every_load(make_daemon):
+    class Broken:
+        name = "broken"
+
+        def available(self):
+            return True
+
+        def argv(self, video_id, url):
+            return [sys.executable, "-c", "import sys; sys.exit(3)"]
+
+        def describe(self, f):
+            return f"music: {f}"
+
+    logs = []
+    d = make_daemon(analyzer=Broken(), serve=False)
+    d.log = logs.append
+    d._analyze_logged("aaaaaaaaaa1", "fake://aaaaaaaaaa1")
+    assert d.store.features("aaaaaaaaaa1") == {"error": "analyzer exited 3: "}
+    assert any("analyze aaaaaaaaaa1: analyzer exited 3" in m for m in logs)
+    assert d._analyze("aaaaaaaaaa1") == {"error": "analyzer exited 3: "} and not d.analyzing

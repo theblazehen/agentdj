@@ -16,7 +16,7 @@ from collections import Counter, deque
 from collections.abc import Mapping
 from typing import Any
 
-from agentdj.models import model_path
+from agentdj.models import import_mediapipe_tasks, model_path
 from agentdj.plugins import BaseSensor, Poll, Retention
 
 BLEND = {
@@ -181,6 +181,7 @@ class FaceSensor(BaseSensor):
             self.hand_face += any(np.linalg.norm(px(w) - px(0)) < 0.6 * sw for w in wrists)
 
     def run(self) -> None:
+        import_mediapipe_tasks()
         import mediapipe as mp
         import numpy as np
         import onnxruntime as ort

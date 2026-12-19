@@ -23,11 +23,12 @@ from typing import IO, Any
 
 from agentdj import __version__
 from agentdj.api import ApiError, Client
-from agentdj.cli import fmt_history, fmt_hit, fmt_queue, fmt_similar, fmt_status, fmt_wakes
+from agentdj.cli import fmt_history, fmt_hit, fmt_queue, fmt_similar, fmt_skip, fmt_status, fmt_wakes
 
 PROTOCOL_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
 WAIT_MAX_S = 290.0
 WAIT_SLICE_S = 5.0  # the wait tool polls the daemon in slices, so a cancelled call stops soon
+WAIT_GRACE_S = 0.5  # time left for the daemon's reply after its block
 
 INSTRUCTIONS = """agentdj is a local DJ daemon. It plays music one track ahead and wakes you when there is a pick
 to make: a new track started (queue the next one), the queue is about to run dry, playback stopped,
@@ -157,6 +158,7 @@ class McpServer:
         self.wait_cursor: int | None = start
         self.wait_lock = threading.Lock()
         self.inflight: dict[Any, threading.Event] = {}  # request id -> set when the client cancels it
+        self.waits: list[threading.Thread] = []
 
     # -- transport
 
@@ -182,7 +184,14 @@ class McpServer:
                 continue  # a response to something we never ask
             if "id" in msg:
                 cancelled = self.inflight[msg["id"]] = threading.Event()
-                self.pool.submit(self._request, msg, cancelled)
+                if _is_wait(msg):
+                    # waits block for minutes: each gets its own thread, timed from receipt, so
+                    # overlapping waits never queue for (or occupy) the workers other tools use
+                    t = threading.Thread(target=self._request, args=(msg, cancelled, time.monotonic()), daemon=True)
+                    self.waits.append(t)
+                    t.start()
+                else:
+                    self.pool.submit(self._request, msg, cancelled, time.monotonic())
             elif msg["method"] == "notifications/cancelled":
                 if ev := self.inflight.get((msg.get("params") or {}).get("requestId")):
                     ev.set()
@@ -191,11 +200,13 @@ class McpServer:
                 threading.Thread(target=self._push, name="mcp-push", daemon=True).start()
         self.stopping.set()
         self.pool.shutdown(wait=True)  # stdin closed: answer what was asked, then exit
+        for t in self.waits:
+            t.join()
 
-    def _request(self, msg: dict, cancelled: threading.Event) -> None:
+    def _request(self, msg: dict, cancelled: threading.Event, received: float) -> None:
         """Answer one request, unless the client cancelled it meanwhile (no reply is due then)."""
         try:
-            reply: dict[str, Any] = {"result": self.handle(msg["method"], msg.get("params") or {}, cancelled)}
+            reply: dict[str, Any] = {"result": self.handle(msg["method"], msg.get("params") or {}, cancelled, received)}
         except RpcError as e:
             reply = {"error": {"code": e.code, "message": str(e)}}
         except Exception as e:
@@ -240,7 +251,9 @@ class McpServer:
 
     # -- MCP methods
 
-    def handle(self, method: str, params: dict, cancelled: threading.Event | None = None) -> Any:
+    def handle(
+        self, method: str, params: dict, cancelled: threading.Event | None = None, received: float | None = None
+    ) -> Any:
         if method == "initialize":
             want = params.get("protocolVersion")
             caps: dict[str, Any] = {"tools": {}, "resources": {}}
@@ -257,7 +270,12 @@ class McpServer:
         if method == "tools/list":
             return {"tools": TOOLS}
         if method == "tools/call":
-            return self.call_tool(params.get("name", ""), params.get("arguments") or {}, cancelled or threading.Event())
+            return self.call_tool(
+                params.get("name", ""),
+                params.get("arguments") or {},
+                cancelled or threading.Event(),
+                time.monotonic() if received is None else received,
+            )
         if method == "resources/list":
             return {"resources": RESOURCES}
         if method == "resources/templates/list":
@@ -278,7 +296,7 @@ class McpServer:
             raise RpcError(-32603, str(e)) from e
         return {"contents": [{"uri": uri, "mimeType": mime, "text": text}]}
 
-    def call_tool(self, name: str, args: dict, cancelled: threading.Event) -> dict:
+    def call_tool(self, name: str, args: dict, cancelled: threading.Event, received: float | None = None) -> dict:
         tools: dict[str, Callable[[dict], str]] = {
             "status": lambda a: fmt_status(self.call("status", n=a.get("n", 3))),
             "queue": lambda a: fmt_queue(
@@ -291,13 +309,10 @@ class McpServer:
             "similar": lambda a: fmt_similar(self.call("similar", query=a["query"], pick=a.get("pick", 0))),
             "history": lambda a: fmt_history(self.call("history", n=a.get("n", 10))),
             "feedback": self._feedback,
-            "skip": lambda a: (
-                self.call("skip", timeout=70, by="listener" if a.get("listener") else "agent"),
-                "skipped",
-            )[1],
+            "skip": lambda a: fmt_skip(self.call("skip", timeout=70, by="listener" if a.get("listener") else "agent")),
             "pause": lambda a: (self.call("pause"), "pause toggled")[1],
             "volume": lambda a: (self.call("volume", delta=int(a["delta"])), f"volume {int(a['delta']):+d}")[1],
-            "wait": lambda a: self._wait(a, cancelled),
+            "wait": lambda a: self._wait(a, cancelled, time.monotonic() if received is None else received),
         }
         if name not in tools:
             raise RpcError(-32602, f"unknown tool: {name}")
@@ -315,19 +330,21 @@ class McpServer:
         res = self.call("feedback", kind=kind, **params)
         return f"{kind} recorded on {res.get('track') or 'nothing playing'}"
 
-    def _wait(self, a: dict, cancelled: threading.Event) -> str:
-        """Wakes since this server's wait cursor, within one deadline (at most 290 s) that also
-        covers waiting for an earlier wait call to finish. The cursor moves only when wakes are
-        returned to a call that was not cancelled."""
+    def _wait(self, a: dict, cancelled: threading.Event, received: float) -> str:
+        """Wakes since this server's wait cursor, within one deadline (at most 290 s) counted from
+        when the call arrived, which also covers waiting for an earlier wait call to finish and
+        bounds every daemon call. The cursor moves only when wakes are returned to a call that was
+        not cancelled."""
         block = max(0.0, min(float(a.get("timeout_s", WAIT_MAX_S)), WAIT_MAX_S))
-        t0 = time.monotonic()
-        deadline = t0 + block
-        if not self.wait_lock.acquire(timeout=max(block, 0.001)):
+        deadline = received + block
+        if not self.wait_lock.acquire(timeout=max(deadline - time.monotonic(), 0.001)):
             return f"nothing yet (another wait call was running for {block:.0f}s); call wait again"
         try:
             while not cancelled.is_set():
-                left = max(0.0, min(deadline - time.monotonic(), WAIT_SLICE_S))
-                res = self.call("wait", timeout=left + 30, after=self.wait_cursor, block_s=left)
+                remaining = deadline - time.monotonic()
+                # the daemon answers within `left`; the socket gives it until the deadline
+                left = max(0.0, min(remaining - WAIT_GRACE_S, WAIT_SLICE_S))
+                res = self.call("wait", timeout=max(remaining, WAIT_GRACE_S), after=self.wait_cursor, block_s=left)
                 if cancelled.is_set():
                     break
                 if res["wakes"]:
@@ -335,8 +352,12 @@ class McpServer:
                     return fmt_wakes(res["wakes"])
                 if self.wait_cursor is None:
                     self.wait_cursor = res["cursor"]
-                if time.monotonic() >= deadline:
-                    return f"nothing yet (no wake within {time.monotonic() - t0:.0f}s); call wait again"
+                if time.monotonic() >= deadline - WAIT_GRACE_S:
+                    return f"nothing yet (no wake within {time.monotonic() - received:.0f}s); call wait again"
             return "cancelled"
         finally:
             self.wait_lock.release()
+
+
+def _is_wait(msg: dict) -> bool:
+    return msg.get("method") == "tools/call" and (msg.get("params") or {}).get("name") == "wait"

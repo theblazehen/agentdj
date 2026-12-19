@@ -3,6 +3,7 @@ tables, and the one-line format the agent reads."""
 
 from __future__ import annotations
 
+import json
 import math
 import statistics
 import time
@@ -50,6 +51,16 @@ MEANS = {
 }
 SUMS = ("keys", "clicks", "switches", "blinks", "pauses", "bksp", "mouse_px")
 POSTURE = ("neck", "near", "pitch", "hand_face")
+# every bucket field the summary reads by name, with the type it reads it as; other fields are
+# aggregated generically (plugin_fields). Exec sensors may declare these only with this type.
+FIELD_TYPES: dict[str, str] = {
+    **dict.fromkeys((*MEANS, *SUMS, "mouse_s", "bob_bpm", "tempo", "hr"), "number"),
+    **dict.fromkeys(("emotion", "titles", "win", "gaze_mon", "gaze_win"), "map"),
+    "phone_app": "text",
+    "typed": "typing label",
+    "typed_mood": "typing concepts",
+}
+BUILTIN = frozenset(FIELD_TYPES) - {"typed_mood"}
 
 
 def r(x: Any, n: int = 2) -> float | None:
@@ -57,7 +68,16 @@ def r(x: Any, n: int = 2) -> float | None:
 
 
 def _jx(k: str) -> str:
-    return f"json_extract(data, '$.\"{k}\"')"
+    """A bucket field as a number (booleans as 0/1); NULL when missing or of another type, so a
+    plugin's wrongly typed value cannot break or skew a summary."""
+    p = f"'$.\"{k}\"'"
+    return f"(CASE WHEN json_type(data, {p}) IN ('integer', 'real', 'true', 'false') THEN json_extract(data, {p}) END)"
+
+
+def _tx(k: str) -> str:
+    """A bucket field as text; NULL when missing or of another type."""
+    p = f"'$.\"{k}\"'"
+    return f"(CASE WHEN json_type(data, {p}) = 'text' THEN json_extract(data, {p}) END)"
 
 
 NUMERIC = "j.type IN ('integer', 'real')"  # json_each yields one null row for a null field
@@ -82,7 +102,7 @@ def _shares(store: Store, play_id: int, field: str, n: int, mean: bool = False) 
 
 def _label_shares(store: Store, play_id: int, field: str, n: int) -> dict[str, float]:
     rows = store.q(
-        f"SELECT {_jx(field)} AS v, COUNT(*) AS c FROM buckets WHERE play_id = ? AND {_jx(field)} IS NOT NULL "
+        f"SELECT {_tx(field)} AS v, COUNT(*) AS c FROM buckets WHERE play_id = ? AND v IS NOT NULL "
         "GROUP BY v ORDER BY c DESC",
         (play_id,),
     )
@@ -181,7 +201,7 @@ def summarize(
         )
     }
     apps = store.q(
-        f"SELECT {_jx('phone_app')} AS v, COUNT(*) AS c FROM buckets WHERE play_id = ? AND v IS NOT NULL "
+        f"SELECT {_tx('phone_app')} AS v, COUNT(*) AS c FROM buckets WHERE play_id = ? AND v IS NOT NULL "
         "GROUP BY v ORDER BY c DESC LIMIT 2",
         (pid,),
     )
@@ -190,23 +210,10 @@ def summarize(
         v = a[f"sum_{k}"]
         return None if v is None else r(v / mins, nd)
 
-    length, heard = play.get("length") or 0, play.get("heard") or 0
     keys = a["sum_keys"]
     titles = _shares(store, pid, "titles", 3)
     s: dict[str, Any] = {
-        "title": play["title"],
-        "artist": play["artist"],
-        "videoId": play.get("video_id"),
-        "length": r(length, 0),
-        "start": r(play["start"], 0),
-        "end": r(end, 0),
-        "heard": r(heard, 0),
-        "heard_frac": r(heard / length) if length else None,
-        "ended": ended,
-        "feedback": store.feedback_for(pid),
-        "queued": bool(play.get("queued")),
-        "tag": play.get("tag") or "",
-        "why": play.get("why") or "",
+        **basics(store, play, end, ended),
         "kpm": rate("keys"),
         "cpm": rate("clicks"),
         "spm": rate("switches", 1),
@@ -228,11 +235,82 @@ def summarize(
         "gaze_mon": _shares(store, pid, "gaze_mon", 3, mean=True),
         "gaze_win": _shares(store, pid, "gaze_win", 3, mean=True),
         "music": {k: v for k, v in (music or {}).items() if k not in ("t", "secs", "videoId")} or None,
-        "end_reliability": play.get("end_reliability"),
     }
     s["typing"] = typing_fold(store.typed_between(play["start"], end + 30), decode)
     s["posture"] = posture(store, s, end)
+    s["sensors"] = plugin_fields(store, pid) or None
     return s
+
+
+def basics(store: Store, play: Mapping[str, Any], end: float, ended: str) -> dict[str, Any]:
+    """The play itself: track, timing, how it ended and the feedback on it (no sensor values)."""
+    length, heard = play.get("length") or 0, play.get("heard") or 0
+    return {
+        "title": play["title"],
+        "artist": play["artist"],
+        "videoId": play.get("video_id"),
+        "length": r(length, 0),
+        "start": r(play["start"], 0),
+        "end": r(end, 0),
+        "heard": r(heard, 0),
+        "heard_frac": r(heard / length) if length else None,
+        "ended": ended,
+        "feedback": store.feedback_for(play["id"]),
+        "queued": bool(play.get("queued")),
+        "tag": play.get("tag") or "",
+        "why": play.get("why") or "",
+        "end_reliability": play.get("end_reliability"),
+    }
+
+
+def _kind(json_type: str) -> str:
+    return "number" if json_type in ("integer", "real", "true", "false") else json_type
+
+
+def _aggregate(values: list[tuple[str, Any]]) -> Any:
+    """One field's values over a play's buckets, as (SQLite JSON type, value): numbers their mean,
+    text its most common value, maps the mean of each key over the buckets that have the field,
+    lists the share of buckets each item is in. Values of a minority type are ignored."""
+    kind = Counter(_kind(t) for t, _ in values).most_common(1)[0][0]
+    vs = [v for t, v in values if _kind(t) == kind]
+    if kind == "number":
+        return r(statistics.fmean(float(v) for v in vs), 3)
+    if kind == "text":
+        return Counter(vs).most_common(1)[0][0]
+    if kind == "object":
+        maps = [m for m in map(json.loads, vs) if isinstance(m, dict)]
+        sums: Counter[str] = Counter()
+        for m in maps:
+            for k, x in m.items():
+                if isinstance(x, int | float) and not isinstance(x, bool):
+                    sums[k] += x
+        return {k: r(x / len(maps), 3) for k, x in sorted(sums.items(), key=lambda kv: -kv[1])} or None
+    if kind == "array":
+        lists = [x for x in map(json.loads, vs) if isinstance(x, list)]
+        items = Counter(i for x in lists for i in {i for i in x if isinstance(i, str | int | float)})
+        return {str(k): r(n / len(lists)) for k, n in items.most_common(5)} or None
+    return None
+
+
+def plugin_fields(store: Store, play_id: int) -> dict[str, dict[str, Any]]:
+    """Per-play aggregates of the stored fields the fixed summary above does not cover (exec
+    sensors' fields, face blendshapes and the like), by sensor, so they outlive the buckets'
+    aggregated retention. See _aggregate for how each type is folded."""
+    owner = {f: sensor for f, (sensor, ret) in store.fields().items() if ret != "discarded" and f not in BUILTIN}
+    if not owner:
+        return {}
+    values: dict[str, list[tuple[str, Any]]] = {}
+    for x in store.q(
+        "SELECT j.key AS k, j.type AS t, j.value AS v FROM buckets b, json_each(b.data) j WHERE b.play_id = ?",
+        (play_id,),
+    ):
+        if x["k"] in owner and x["t"] != "null":
+            values.setdefault(x["k"], []).append((x["t"], x["v"]))
+    out: dict[str, dict[str, Any]] = {}
+    for f, vs in sorted(values.items()):
+        if (agg := _aggregate(vs)) is not None:
+            out.setdefault(owner[f], {})[f] = agg
+    return dict(sorted(out.items()))
 
 
 # every key summarize() returns; imported summaries keep only these
@@ -241,7 +319,7 @@ SUMMARY_KEYS = frozenset(
         *("title", "artist", "videoId", "length", "start", "end", "heard", "heard_frac", "ended", "feedback"),
         *("queued", "tag", "why", "kpm", "cpm", "spm", "idle_frac", "win", "titles", "blinks_pm", "bob_max"),
         *("sync_frac", "tempo", "hr", "pauses_pm", "phone_apps", "emotion", "bksp_frac", "mouse_ppm", "typed"),
-        *("gaze_mon", "gaze_win", "music", "end_reliability", "typing", "posture"),
+        *("gaze_mon", "gaze_win", "music", "end_reliability", "typing", "posture", "sensors"),
         *MEANS,
     )
 )
@@ -252,6 +330,16 @@ def fmt_posture(p: Mapping[str, int] | None) -> str:
         return ""
     names = {"neck": "neck height", "near": "closeness", "pitch": "head-down", "hand_face": "hand@face"}
     return " (vs today: " + ", ".join(f"{names[k]} p{v}" for k, v in p.items()) + ")"
+
+
+def fmt_fields(fields: Mapping[str, Any]) -> str:
+    """Generically aggregated fields: `name value`, maps and lists as their top three entries."""
+    out = []
+    for k, v in fields.items():
+        if isinstance(v, dict):
+            v = "{" + ", ".join(f"{a} {b}" for a, b in list(v.items())[:3]) + "}"
+        out.append(f"{k} {v}")
+    return " ".join(out)
 
 
 # fields of the optional summary sections: a section is shown when any of its sensors reported
@@ -299,6 +387,7 @@ def fmt_summary(s: Mapping[str, Any], describe: Callable[[dict | None], str] | N
         if ty
         else ""
     )
+    sensors = "".join(f" | {name}: {fmt_fields(fields)}" for name, fields in (s.get("sensors") or {}).items())
     music = f" || {describe(s['music']) if describe else s['music']}" if s.get("music") else ""
     return (
         f"{s['title']} — {s['artist']} [{q}{tag}] heard {mmss(s.get('heard'))}/{mmss(s.get('length'))} "
@@ -307,5 +396,5 @@ def fmt_summary(s: Mapping[str, Any], describe: Callable[[dict | None], str] | N
         f"{win} | {face} | "
         f"tempo {s.get('tempo')} {s.get('dbfs')}dBFS | hr {s.get('hr')} (snr {s.get('hr_snr')}) | "
         f"typing iki {s.get('iki_ms')}ms cv {s.get('iki_cv')} pauses/min {s.get('pauses_pm')} | "
-        f"phone on {s.get('phone_on')} {s.get('phone_apps')}{more}{work}{typing}{music}"
+        f"phone on {s.get('phone_on')} {s.get('phone_apps')}{more}{work}{typing}{sensors}{music}"
     )

@@ -160,19 +160,19 @@ def step(state: WakeState, tick: Tick, cfg: WakeConfig) -> tuple[WakeState, list
             how = "dislike + skip" if f.kind == "dislike" and f.skip else f.kind
             out.append(Wake("feedback", f"you: {how} on {where}", play_id=f.play_id))
 
-    if not tick.player_ok:
-        once(NO_PLAYER, NO_PLAYER, f"player unavailable: {tick.player_error}")
-        return replace(state, flags=frozenset(flags)), out
-    flags.discard(NO_PLAYER)
-
-    playing = tick.status == "playing"
+    playing = tick.player_ok and tick.status == "playing"
     for c in tick.candidates:
         gap = cfg.candidate_gap_s.get(c.kind, c.gap_s)
         notify = playing and now - candidate_at.get(c.kind, float("-inf")) > gap
         if notify:
             candidate_at[c.kind] = now
-        # paused music: nothing to react to, only noted
+        # paused music or no player: nothing to react to, only noted
         out.append(Wake(c.kind, c.text, notify, extra=f": {c.detail}" if c.detail else ""))
+
+    if not tick.player_ok:
+        once(NO_PLAYER, NO_PLAYER, f"player unavailable: {tick.player_error}")
+        return replace(state, flags=frozenset(flags), candidate_at=candidate_at), out
+    flags.discard(NO_PLAYER)
 
     early = tick.early if tick.early is not None and early_due(state, tick, cfg) else None
     play_id = p.id if p else None

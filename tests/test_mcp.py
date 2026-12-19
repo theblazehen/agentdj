@@ -210,7 +210,7 @@ def test_overlapping_waits_share_one_deadline(session):
 
     def wait() -> None:
         t0 = time.monotonic()
-        assert "nothing yet" in s.server._wait({"timeout_s": 1}, threading.Event())
+        assert "nothing yet" in s.server._wait({"timeout_s": 1}, threading.Event(), time.monotonic())
         took.append(time.monotonic() - t0)
 
     threads = [threading.Thread(target=wait) for _ in range(2)]
@@ -219,3 +219,39 @@ def test_overlapping_waits_share_one_deadline(session):
     for t in threads:
         t.join(10)
     assert len(took) == 2 and max(took) < 1.8
+
+
+def test_queued_waits_hold_up_no_other_tool_and_keep_their_deadline(session):
+    d, s = session()
+    s.start()
+    until(lambda: d.store.q("SELECT 1 FROM wakes WHERE kind = 'stopped'"))
+    s.server.wait_cursor = d.store.last_wake_id()
+    ids = []
+    t0 = time.monotonic()
+    for _ in range(10):  # more than the worker pool
+        s.rid += 1
+        ids.append(s.rid)
+        s.send(
+            {
+                "jsonrpc": "2.0",
+                "id": s.rid,
+                "method": "tools/call",
+                "params": {"name": "wait", "arguments": {"timeout_s": 2}},
+            }
+        )
+    assert "loaded next" in s.tool("status")["text"]
+    assert time.monotonic() - t0 < 1.5
+    for rid in ids:
+        assert "nothing yet" in s.next(lambda m, rid=rid: m.get("id") == rid, timeout=5)["result"]["content"][0]["text"]
+    assert time.monotonic() - t0 < 3.5  # each within its own 2 s, counted from receipt
+
+
+def test_skip_reports_when_nothing_was_skipped(session):
+    player = FakePlayer()
+    d, s = session(player=player)
+    s.start()
+    s.tool("queue", query="voodoo prodigy")
+    until(lambda: d.cur)
+    s.tool("queue", query="voodoo prodigy")  # the agent's pick is what plays already
+    assert s.tool("skip")["text"] == "not skipped: Voodoo People — The Prodigy is already playing"
+    assert d.cur["key"] == "Voodoo People — The Prodigy"

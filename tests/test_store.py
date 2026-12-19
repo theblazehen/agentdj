@@ -189,3 +189,44 @@ def test_summary_skips_null_dict_fields(store):
     s = summarize(store, store.play(pid), 30.0, "natural")
     assert s["emotion"] == {"happy": 0.5} and s["win"] == {"term": 1.0}
     assert fmt_summary({**s, "valence": 0.1}).count("(happy 0.5)") == 1
+
+
+def test_plugin_fields_get_a_per_play_aggregate_that_outlives_pruning(store):
+    store.declare("box", {"load1": "aggregated", "state": "aggregated", "apps": "aggregated", "tags": "raw"})
+    pid = store.start_play(key="T — A", title="T", artist="A", length=100, start=0.0)
+    store.add_bucket(10.0, 10, pid, True, {"box": {"load1": 1.0, "state": "busy", "apps": {"a": 1.0}, "tags": ["x"]}})
+    store.add_bucket(20.0, 10, pid, True, {"box": {"load1": 2, "state": "busy", "apps": {"a": 0.5, "b": 0.5}}})
+    store.add_bucket(30.0, 10, pid, True, {"box": {"load1": 3.0, "state": "idle", "tags": ["x", "y"]}})
+    s = summarize(store, store.play(pid), 40.0, "natural")
+    assert s["sensors"] == {
+        "box": {"apps": {"a": 0.75, "b": 0.25}, "load1": 2.0, "state": "busy", "tags": {"x": 1.0, "y": 0.5}}
+    }
+    store.update_play(pid, end=40.0, ended="natural", summary=s)
+    store.prune(now=10 * 86400)
+    assert store.bucket(1)["data"] == {"tags": ["x"]}  # aggregated fields gone from the bucket
+    (kept,) = store.plays()
+    assert kept["sensors"]["box"]["load1"] == 2.0
+    assert "| box: apps {a 0.75, b 0.25} load1 2.0 state busy tags {x 1.0, y 0.5}" in fmt_summary(kept)
+
+
+def test_wrongly_typed_builtin_fields_cannot_break_a_summary(store):
+    store.declare("x", {"tempo": "raw", "hr": "raw", "smile": "raw", "phone_app": "raw"})
+    pid = store.start_play(key="T — A", title="T", artist="A", length=100, start=0.0)
+    store.add_bucket(10.0, 10, pid, True, {"x": {"tempo": "fast", "hr": [1], "smile": "wide", "phone_app": 3}})
+    store.add_bucket(20.0, 10, pid, True, {"x": {"tempo": 120, "smile": 0.5}})
+    s = summarize(store, store.play(pid), 30.0, "natural")
+    assert (s["tempo"], s["hr"], s["smile"], s["phone_apps"]) == (120, None, 0.5, [])
+
+
+def test_tightened_retention_reaches_buckets_pruned_before(tmp_path):
+    s = Store(tmp_path / "t.db", aggregated_days=1, log=lambda m: None)
+    s.declare("a", {"x": "raw", "y": "aggregated"})
+    old = s.add_bucket(1.0, 10, None, True, {"a": {"x": 1, "y": 2}})
+    s.prune(now=10 * 86400)
+    assert s.bucket(old)["data"] == {"x": 1}
+    s.close()
+    s = Store(tmp_path / "t.db", aggregated_days=1, log=lambda m: None)
+    s.declare("a", {"x": "aggregated", "y": "aggregated"})
+    s.prune(now=10 * 86400)
+    assert s.bucket(old)["data"] == {}
+    s.close()

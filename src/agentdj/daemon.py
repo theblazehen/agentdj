@@ -63,6 +63,7 @@ NATURAL_TAIL_S = 15  # heuristic: an end within this many seconds of the track's
 WAIT_MAX_S = 290.0
 NOW_WAIT_S = 40.0  # `now` waits this long for the agent's pick to load before giving up
 PLAYED_URLS = 200  # player entries remembered as having become a play
+ANALYZE_TIMEOUT_S = 900
 
 
 def _stderr(msg: str) -> None:
@@ -125,8 +126,11 @@ class Daemon:
         self.pending_skip: int | None = None
         self.ends: dict[str, Ended] = {}  # player-reported ends by URL
         self.played_urls: dict[str, None] = {}  # player entries that became a play (ordered set)
-        self.failed: set[str] = set()
+        self.failed: dict[str, str] = {}  # videoId -> track key, picks that could not be loaded (under lock)
         self.resolving = threading.Event()
+        self.load_gen = 0  # loads finished; a tick plans only when none finished since it read the player
+        self.new_play: NewPlay | None = None  # set when this tick's reconciliation opened a play
+        self.analyzing: dict[str, threading.Event] = {}  # videoId -> set when its analysis ends (under lock)
         self.pending_failures: list[tuple[str, str]] = []
         self.pending_feedback: list[Feedback] = []
         self.first_read = True
@@ -226,6 +230,7 @@ class Daemon:
         last = getattr(self, "_last_tick", now)
         self._last_tick = now
         dt = now - last
+        self.new_play = None
         while True:
             try:
                 c = self.cmds.get_nowait()
@@ -249,22 +254,8 @@ class Daemon:
             if p.context:
                 self.contexts[s.name] = p.context
 
-        if not self.player_ok and now >= self.player_retry_at:
-            try:
-                self.player.start()
-                self.player_ok = True
-            except Exception as e:
-                self.player_error, self.player_retry_at = str(e), now + 10
-        st, ended = None, []
-        if self.player_ok:
-            try:
-                st = self.player.state()
-                ended = self.player.take_ended()
-            except Exception as e:
-                self.player_ok, self.player_error, self.player_retry_at = False, str(e), now + 1
-                self.log(f"player: {e}")
-        self._player_ends(ended)
-
+        gen = self.load_gen  # before the player is read: a load finishing after it makes this read stale
+        st = self._reconcile(now)
         with self.lock:
             feedback, self.pending_feedback = self.pending_feedback, []
             failures, self.pending_failures = self.pending_failures, []
@@ -277,12 +268,11 @@ class Daemon:
         }
         if st is None:
             return self._step(Tick(player_ok=False, player_error=self.player_error, **base))
-        self.st = st
 
-        new_play = self._sync_play(st, now)
+        new_play = self.new_play
         pick_d = self.store.pick()
         pick = Pick.from_dict(pick_d) if pick_d else None
-        self._keep_ahead(st, pick_d, pick, now)
+        self._keep_ahead(st, pick_d, pick, now, gen)
         if self.pending_skip is not None and self.cur and self.cur["id"] == self.pending_skip and st.ahead:
             self.pending_skip = None
             self.player.skip()
@@ -292,7 +282,8 @@ class Daemon:
             cur["heard"] += dt
             cur["length"] = cur["length"] or st.length
             cur["last_pos"] = st.pos
-        has_next = bool(pick) and pick.key != (cur and cur["key"]) and pick.key not in self.failed
+        with self.lock:
+            has_next = bool(pick) and not self._is_current(pick.video_id) and pick.video_id not in self.failed
         view = (
             PlayView(cur["id"], cur["key"], cur["length"] or 0.0, cur["heard"], cur["tag"], cur["buckets"])
             if cur
@@ -311,6 +302,35 @@ class Daemon:
             tick = replace(tick, early=self._early_read(now))
         return self._step(tick)
 
+    def _reconcile(self, now: float) -> PlayerState | None:
+        """Read the player and bring the plays up to date with it: its end reports kept, the
+        current play closed once the player has left it, a play opened for a new entry (kept in
+        self.new_play for this tick's wakes). None while the player cannot be read. Commands that
+        act on the current play run this first, so they act on the play the player is on."""
+        if not self.player_ok and now >= self.player_retry_at:
+            try:
+                self.player.start()
+                self.player_ok = True
+            except Exception as e:
+                self.player_error, self.player_retry_at = str(e), now + 10
+        if not self.player_ok:
+            return None
+        try:
+            st = self.player.state()
+            ended = self.player.take_ended()
+        except Exception as e:
+            self.player_ok, self.player_error, self.player_retry_at = False, str(e), now + 1
+            self.log(f"player: {e}")
+            return None
+        self._player_ends(ended)
+        self.st = st
+        if (np := self._sync_play(st, now)) is not None:
+            self.new_play = np
+        return st
+
+    def _is_current(self, video_id: str | None) -> bool:
+        return bool(video_id) and self.cur is not None and self.cur.get("video_id") == video_id
+
     def _player_ends(self, ended: list[Ended]) -> None:
         """Keep the player's end reports for the plays they end. An entry that ends in an error
         without ever having become a play could not be played at all: its pick joins the failed
@@ -320,9 +340,9 @@ class Daemon:
             if e.reason == "error" and e.url not in self.played_urls:
                 loaded = self.store.loaded() if loaded is None else loaded
                 if meta := loaded.get(e.url):
-                    if meta["key"] not in self.failed:
-                        self.failed.add(meta["key"])
-                        with self.lock:
+                    with self.lock:
+                        if meta["videoId"] not in self.failed:
+                            self.failed[meta["videoId"]] = meta["key"]
                             self.pending_failures.append(
                                 (meta["key"], f"the player could not play it ({e.detail or 'error'})")
                             )
@@ -392,15 +412,25 @@ class Daemon:
         self.store.update_play(c["id"], heard=c["heard"], last_pos=c["last_pos"], length=c["length"])
 
     def _close(self, cur: dict, now: float) -> None:
-        """End a play: its end reason, then its summary, frozen into the play row."""
+        """End a play: its end reason, then its summary, frozen into the play row. A summary that
+        cannot be computed falls back to the play's basics; the play is left either way, so one
+        bad value cannot hold up the following plays."""
         ended, reliability = self._end_reason(cur)
-        self._save_progress(cur)
-        self.store.update_play(cur["id"], end=now, ended=ended, end_reliability=reliability)
-        self.last_summary = self._summarize(self.store.play(cur["id"]) or {}, now, ended)
-        self.store.update_play(cur["id"], summary=self.last_summary)
-        self.last_key = cur["key"]
-        if cur is self.cur:
-            self.cur, self.ended_by, self.pending_skip = None, None, None
+        try:
+            self._save_progress(cur)
+            self.store.update_play(cur["id"], end=now, ended=ended, end_reliability=reliability)
+            play = self.store.play(cur["id"]) or {}
+            try:
+                s = self._summarize(play, now, ended)
+            except Exception as e:
+                self.log(f"summary of {cur['key']}: {type(e).__name__}: {e}")
+                s = summ.basics(self.store, play, now, ended)
+            self.last_summary = s
+            self.store.update_play(cur["id"], summary=s)
+        finally:
+            self.last_key = cur["key"]
+            if cur is self.cur:
+                self.cur, self.ended_by, self.pending_skip = None, None, None
 
     def _sync_play(self, st: PlayerState, now: float) -> NewPlay | None:
         """Close the current play once the player has left it (another entry, or idle), and open a
@@ -408,7 +438,10 @@ class Daemon:
         previous run continues if the player is still on it, and is closed otherwise."""
         first, self.first_read = self.first_read, False
         if first and (op := self.store.open_play()) is not None:
-            if st.current and op["key"] == st.title:  # the daemon restarted during this play: carry on with it
+            meta = self.store.loaded().get(st.current or "")
+            vid = meta.get("videoId") if meta else None
+            same = vid == op["video_id"] if vid and op["video_id"] else op["key"] == st.title
+            if st.current and same:  # the daemon restarted during this play: carry on with it
                 n = self.store.q("SELECT COUNT(*) AS n FROM buckets WHERE play_id = ?", (op["id"],))[0]["n"]
                 self.cur = {**op, "url": st.current, "buckets": n}
                 self._played(st.current)
@@ -453,7 +486,7 @@ class Daemon:
         self.store.add_event(now, "play", {"key": cur["key"]}, cur["id"])
         # the agent's pick is consumed once it starts; left queued it would be loaded again after
         # every later track. A pick queued meanwhile stays.
-        if (q := self.store.pick()) and Pick.from_dict(q).key == st.title:
+        if (q := self.store.pick()) and self._is_current(q["videoId"]):
             self.store.clear_pick(q)
         if resumed:
             self.log(f"resumed: {st.title}")
@@ -469,12 +502,16 @@ class Daemon:
 
     # ------------------------------------------------------------ one track ahead
 
-    def _keep_ahead(self, st: PlayerState, pick_d: dict | None, pick: Pick | None, now: float) -> None:
-        if self.resolving.is_set():
+    def _keep_ahead(self, st: PlayerState, pick_d: dict | None, pick: Pick | None, now: float, gen: int) -> None:
+        """Plan the entry ahead from `st`, unless a load is running or finished since `st` was read
+        (it would plan against a playlist that has changed)."""
+        if self.resolving.is_set() or self.load_gen != gen:
             return
         loaded = self.store.loaded()
-        cur_key = self.cur["key"] if self.cur else None
-        action = plan_ahead(st, pick, loaded, self.failed, cur_key, now, self.stale_s)
+        cur_vid = self.cur.get("video_id") if self.cur else None
+        with self.lock:
+            failed = dict(self.failed)
+        action = plan_ahead(st, pick, loaded, failed, cur_vid, now, self.stale_s)
         if isinstance(action, Load | Reresolve):
             self._start_load(action.pick, pick_d)
         elif isinstance(action, Adopt):
@@ -482,8 +519,8 @@ class Daemon:
             self.store.set_loaded(action.url, {**action.pick.as_dict(), "key": action.pick.key}, old["loaded_at"])
         elif isinstance(action, NeedFallback) and now >= self.fallback_retry_at:
             fc = self.cfg["fallback"]
-            exclude = {self.cur["video_id"]} if self.cur and self.cur.get("video_id") else set()
-            fb = fallback(self.store.plays(), now, exclude, self.failed, fc["avoid_recent_h"], fc["hour_window"])
+            exclude = {cur_vid} if cur_vid else set()
+            fb = fallback(self.store.plays(), now, exclude, failed, fc["avoid_recent_h"], fc["hour_window"])
             if fb:
                 self._start_load(fb, pick_d)
             else:
@@ -506,26 +543,60 @@ class Daemon:
             self.player.load_next(url, pick.key)
             self.store.add_event(now, "loaded", {"key": pick.key, "tag": pick.tag})
             if self.analyzer and self.store.features(pick.video_id) is None:
-                self.pool.submit(self._analyze, pick.video_id, url)
+                self.pool.submit(self._analyze_logged, pick.video_id, url)
         except Exception as e:
-            self.failed.add(pick.key)
             with self.lock:
+                self.failed[pick.video_id] = pick.key
                 self.pending_failures.append((pick.key, f"{type(e).__name__}: {e}"[:300]))
         finally:
+            self.load_gen += 1
             self.resolving.clear()
 
-    def _analyze(self, video_id: str, url: str | None = None) -> dict | None:
-        if (f := self.store.features(video_id)) is not None:
-            return f
+    def _analyze_logged(self, video_id: str, url: str) -> None:
+        """Background analysis of a loaded track; failures are logged (and cached by _analyze)."""
+        with self.lock:
+            if video_id in self.analyzing:
+                return
+        f = self._analyze(video_id, url)
+        if f and "error" in f:
+            self.log(f"analyze {video_id}: {f['error']}")
+
+    def _analyze(self, video_id: str, url: str | None = None, retry_error: bool = False) -> dict | None:
+        """The track's features, analysed once (a call for a track being analysed waits for that
+        run). A failure is cached as {"error": ...}, so loads do not run it again; `retry_error`
+        (an explicit analyze) does."""
         if self.analyzer is None:
-            return None
+            return self.store.features(video_id)
+        with self.lock:
+            f = self.store.features(video_id)
+            if f is not None and not (retry_error and "error" in f):
+                return f
+            running = self.analyzing.get(video_id)
+            if running is None:
+                done = self.analyzing[video_id] = threading.Event()
+        if running is not None:
+            running.wait(ANALYZE_TIMEOUT_S + 10)
+            return self.store.features(video_id)
+        try:
+            self._run_analyzer(video_id, url)
+        except Exception as e:
+            error = f"{type(e).__name__}: {e}"[:300]
+            self.store.put_features(video_id, None, error=error, analyzer=self.analyzer.name)
+        finally:
+            with self.lock:
+                del self.analyzing[video_id]
+            done.set()
+        return self.store.features(video_id)
+
+    def _run_analyzer(self, video_id: str, url: str | None) -> None:
+        assert self.analyzer is not None
         url = url or self.catalog.resolve(video_id)
         t0 = time.time()
         out = subprocess.run(
             self.analyzer.argv(video_id, url),
             capture_output=True,
             text=True,
-            timeout=900,
+            timeout=ANALYZE_TIMEOUT_S,
             env={**os.environ, "TF_CPP_MIN_LOG_LEVEL": "3"},
         )
         result = None
@@ -543,7 +614,6 @@ class Daemon:
             analyzer=self.analyzer.name,
             secs=secs,
         )
-        return self.store.features(video_id)
 
     # ------------------------------------------------------------ buckets
 
@@ -574,9 +644,13 @@ class Daemon:
         return c.result
 
     def _apply(self, c: _Cmd, now: float) -> Any:
-        name, cur = c.name, self.cur
-        # commands run before the tick reads the player: read it now for where the play is
-        st = self._live_state() if cur and name in ("like", "dislike", "say", "skip", "now") else self.st
+        name = c.name
+        st = self.st
+        if name in ("like", "dislike", "say", "skip", "now"):
+            # act on the play the player is on now: an entry that started since the last tick
+            # becomes the current play first
+            st = self._reconcile(now) or self.st
+        cur = self.cur
         on_cur = bool(cur and st and st.status != "stopped" and st.current == cur["url"])
         pos = st.pos if on_cur and st else (cur["last_pos"] if cur else None)
         self.store.add_event(now, "cmd", {"cmd": name, **c.params, "track": cur and cur["key"]}, cur and cur["id"])
@@ -588,7 +662,11 @@ class Daemon:
             fb = Feedback(name, text or "", bool(c.params.get("skip")), cur and cur["key"], pos, cur and cur["id"])
             with self.lock:
                 self.pending_feedback.append(fb)
-        if name in ("skip", "now") or (name == "dislike" and c.params.get("skip")):
+        skipped = None
+        if name == "now" and self._is_current(c.params.get("video_id")):
+            skipped = False  # the pick `now` was asked for started meanwhile: nothing to skip
+        elif name in ("skip", "now") or (name == "dislike" and c.params.get("skip")):
+            skipped = True
             if cur and on_cur:
                 self.ended_by = (cur["id"], SKIP_ENDS[name])
             if cur and on_cur and st and not st.ahead:  # nothing to skip to yet: hold it
@@ -601,15 +679,10 @@ class Daemon:
             self.player.add_volume(int(c.params.get("delta", 5)))
         elif name == "mark":
             self.store.add_event(now, "mark", {"text": c.params["text"]})
-        return {"ok": True, "track": cur and cur["key"]}
-
-    def _live_state(self) -> PlayerState | None:
-        """The player's state right now; the last tick's when it cannot be read (the tick that
-        follows reports the player as unavailable)."""
-        if self.player_ok:
-            with contextlib.suppress(Exception):
-                return self.player.state()
-        return self.st
+        out = {"ok": True, "track": cur and cur["key"]}
+        if skipped is not None:
+            out["skipped"] = skipped
+        return out
 
     # ------------------------------------------------------------ API
 
@@ -682,7 +755,8 @@ class Daemon:
                 "or choose another pick",
             }
         p = Pick.from_track(t, tag, why)
-        self.failed.discard(p.key)
+        with self.lock:
+            self.failed.pop(p.video_id, None)
         self.store.set_pick(p.as_dict())
         self.store.add_event(time.time(), "queue", p.as_dict())
         return {"queued": p.as_dict(), "hits": hits}
@@ -695,7 +769,7 @@ class Daemon:
         if self.analyzer is None:
             raise ValueError("no analyzer configured or available")
         t, hits, i, _ = self._find(query, pick)
-        f = self._analyze(t.video_id)
+        f = self._analyze(t.video_id, retry_error=True)
         return {"track": hits[i], "features": f, "text": self._describe(f)}
 
     def api_history(self, n: int = 10) -> dict:
@@ -713,37 +787,44 @@ class Daemon:
 
     def api_skip(self, by: str = "listener") -> Any:
         """The listener's skip moves on at once. The agent's (`now`) plays the agent's latest pick:
-        it waits for that pick to be loaded next, and does not skip when it fails to load."""
+        it waits for that pick to be loaded next, and does not skip when it fails to load, or once
+        it has started playing."""
         if by == "listener":
             return self.command("skip")
-        if self._await_pick():
+        p, playing = self._await_pick()
+        if playing:
             return {"ok": True, "track": self.cur and self.cur["key"], "skipped": False}
-        return self.command("now")
+        return self.command("now", video_id=p.video_id if p else None)
 
-    def _await_pick(self, timeout: float = NOW_WAIT_S) -> bool:
-        """Wait until the agent's pick is the entry ahead (False) or already playing (True)."""
+    def _await_pick(self, timeout: float = NOW_WAIT_S) -> tuple[Pick | None, bool]:
+        """Wait until the agent's pick is the entry ahead (pick, False) or already playing (pick,
+        True); (None, False) when there is no pick."""
         deadline = time.monotonic() + timeout
         p = None
         while (q := self.store.pick()) is not None:
             p = Pick.from_dict(q)
-            if p.key in self.failed:
+            with self.lock:
+                failed = p.video_id in self.failed
+            if failed:
                 raise LookupError(f"not skipping: {p.key} could not be loaded; queue something else")
-            if self.cur and self.cur["key"] == p.key:
-                return True
+            if self._is_current(p.video_id):
+                return p, True
             st, loaded = self.st, self.store.loaded()
-            if st and st.current and st.ahead and loaded.get(st.ahead[0], {}).get("key") == p.key:
-                return False
+            if st and st.current and st.ahead and loaded.get(st.ahead[0], {}).get("videoId") == p.video_id:
+                return p, False
             if time.monotonic() > deadline:
                 raise TimeoutError(f"not skipping: {p.key} is still loading after {timeout:.0f}s")
             time.sleep(min(self.tick_s, 0.25))
         # no pick (left): there was none, or it started meanwhile (an idle player starts it at once)
-        return p is not None and self.cur is not None and self.cur["key"] == p.key
+        return p, p is not None and self._is_current(p.video_id)
 
     def api_status(self, n: int = 3) -> dict:
         st, cur = self.st, self.cur
         loaded = self.store.loaded()
         last_input = self.live.get("last_input")
         lb = self.store.last_bucket()
+        with self.lock:
+            failed = sorted(self.failed.values())
         return {
             "t": time.time(),
             "player": st and {"status": st.status, "key": st.title, "pos": st.pos, "length": st.length},
@@ -756,7 +837,7 @@ class Daemon:
             "present": self.live.get("present"),
             "last_input_s_ago": round(time.time() - last_input) if last_input else None,
             "last_bucket": lb and {"t": lb["t"], "dur": lb["dur"], "playing": bool(lb["playing"]), **lb["data"]},
-            "failed": sorted(self.failed),
+            "failed": failed,
             "recent": self.api_history(n)["plays"] if n else [],
         }
 

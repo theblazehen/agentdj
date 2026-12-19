@@ -32,6 +32,7 @@ from collections.abc import Mapping
 from typing import IO, Any
 
 from agentdj.plugins import Candidate, Poll, Retention, SensorContext
+from agentdj.summary import FIELD_TYPES
 
 TYPES = ("number", "text", "map")
 RETENTIONS = ("raw", "aggregated", "discarded")
@@ -72,6 +73,8 @@ def parse_hello(line: bytes | str) -> tuple[str, dict[str, tuple[str, Retention]
     for f, spec in h["fields"].items():
         if not isinstance(spec, dict) or spec.get("type") not in TYPES or spec.get("retention") not in RETENTIONS:
             raise HelloError(f"field {f!r} needs a type (number|text|map) and a retention (raw|aggregated|discarded)")
+        if (builtin := FIELD_TYPES.get(f)) is not None and builtin != spec["type"]:
+            raise HelloError(f"field {f!r} is a built-in field of type {builtin}; declare it as that or rename it")
         fields[f] = (spec["type"], spec["retention"])
     return h["name"], fields
 
@@ -211,6 +214,9 @@ class ExecSensor:
             self.proc = proc
         assert proc.stdout is not None and proc.stderr is not None
         threading.Thread(target=self._stderr, args=(proc.stderr,), daemon=True).start()
+        # the process is watched apart from its stdout: once it exits, what it left running in its
+        # group (which may hold stdout open) is killed, so the read below reaches EOF
+        threading.Thread(target=self._watch, args=(proc,), daemon=True).start()
         hello = threading.Event()
         timers = [threading.Timer(self.hello_timeout_s, lambda: hello.is_set() or self._kill(proc, "sent no hello"))]
         if self.mode == "poll":
@@ -313,15 +319,35 @@ class ExecSensor:
                 if text := line.decode(errors="replace").rstrip():
                     self.log(f"stderr: {text[:500]}")
 
+    def _watch(self, proc: subprocess.Popen) -> None:
+        proc.wait()
+        self._kill_group(proc)
+
     def _kill(self, proc: subprocess.Popen, why: str = "") -> None:
-        if proc.poll() is not None:
-            return
-        if why:
+        """Stop the process and everything in its process group, even when the process itself has
+        already exited and left children behind."""
+        if why and proc.poll() is None:
             self.log(f"killing it: {why}")
-        with contextlib.suppress(ProcessLookupError):
-            os.killpg(proc.pid, signal.SIGTERM)
-        try:
+        self._kill_group(proc)
+        with contextlib.suppress(subprocess.TimeoutExpired):
             proc.wait(2)
-        except subprocess.TimeoutExpired:
-            with contextlib.suppress(ProcessLookupError):
-                os.killpg(proc.pid, signal.SIGKILL)
+
+    @staticmethod
+    def _kill_group(proc: subprocess.Popen) -> None:
+        """SIGTERM the process group (its id is the process's pid: it was started in a new
+        session), SIGKILL what is left after 2 s. Once the group is gone it is never signalled
+        again, so a reused id cannot be hit."""
+        if getattr(proc, "group_gone", False):
+            return
+        for sig in (signal.SIGTERM, signal.SIGKILL):
+            deadline = time.monotonic() + 2
+            try:
+                os.killpg(proc.pid, sig)
+                while time.monotonic() < deadline:
+                    time.sleep(0.02)
+                    os.killpg(proc.pid, 0)
+            except ProcessLookupError:
+                proc.group_gone = True  # type: ignore[attr-defined]
+                return
+            except PermissionError:
+                return

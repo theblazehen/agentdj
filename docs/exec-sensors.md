@@ -28,7 +28,8 @@ backoff_max_s = 300              # the wait doubles per crash up to this
 
 - `stream`: one long-running process that prints readings as it goes. When it exits it is started
   again after `backoff_s`, doubling per crash up to `backoff_max_s`; a run that lasted a minute or
-  more starts the backoff over. The daemon kills it (and its process group) when it stops.
+  more starts the backoff over. The daemon kills it (and its process group) when it stops. When
+  the process exits, anything it started in its process group is killed too.
 - `poll`: the command runs every `interval_s`, prints its lines and exits. A run that fails (no
   hello, non-zero exit, timeout) delays the next one with the same backoff.
 
@@ -52,9 +53,14 @@ Every line on stdout is one JSON object.
      as time shares).
    - `retention`: `raw` (kept), `aggregated` (kept for `[retention] aggregated_days`, then only in
      the per-track summaries), or `discarded` (never written). A field's retention can be tightened
-     in a later hello, never loosened: a looser one keeps the stricter retention.
+     in a later hello, which also applies to the values already stored, never loosened: a looser
+     one keeps the stricter retention.
+   - Each play's summary aggregates every stored field under `sensors.<name>`: numbers as their
+     mean, text as its most common value, maps as the mean of each key. The agent sees it in the
+     track summaries as `| <name>: field value ...`.
    - Fields are stored under the configured sensor name; a field name another sensor already uses
-     is refused. A process whose first line is not a valid hello is stopped (and restarted with
+     is refused, and so is a name the summary reads itself (such as `tempo`, `hr`, `smile`,
+     `keys`) declared with another type than the summary expects. A process whose first line is not a valid hello is stopped (and restarted with
      backoff).
 
 2. Then readings, as often as the sensor likes:

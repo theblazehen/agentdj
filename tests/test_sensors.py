@@ -2,6 +2,7 @@
 
 import math
 import struct
+import time
 
 import numpy as np
 
@@ -11,7 +12,8 @@ from agentdj.sensors.input import EV_FMT, EV_KEY, EV_REL, InputSensor, devices
 from agentdj.sensors.mic import MicSensor
 from agentdj.sensors.playback import tempo_from_onsets
 from agentdj.sensors.window import WindowSensor
-from agentdj_contrib.gaze import Ridge, where
+from agentdj_contrib import gaze
+from agentdj_contrib.gaze import GazeSensor, Ridge, where
 from agentdj_contrib.heartrate import pos_bpm
 from agentdj_contrib.phone import parse as phone_parse
 from agentdj_contrib.room import RoomSensor
@@ -155,6 +157,36 @@ def test_heartrate_pos_recovers_a_pulse():
     samples = [(x, 150 + 0.3 * p, 100 + p, 80 + 0.5 * p) for x, p in zip(t, pulse, strict=True)]
     got, snr = pos_bpm(samples, fs)
     assert abs(got - bpm) < 3 and snr > 0.6
+
+
+def test_gaze_click_calibration_records_float32_landmarks(tmp_path, monkeypatch):
+    """The whole path from a face frame (NumPy float32 landmarks and head pose, as mediapipe and
+    the transformation matrix give them) and a click to a stored calibration sample."""
+    from agentdj.store import Store
+
+    store = Store(tmp_path / "g.db", log=lambda m: None)
+    recorded = []
+
+    def record(kind, row):
+        recorded.append(kind)
+        store.add_calib(kind.removeprefix("calib."), row["t"], {k: v for k, v in row.items() if k != "t"})
+
+    g = GazeSensor({"every": 1})
+    g.ctx = SensorContext(Bus(), TypingTap(), record, store.calib, lambda m: None, lambda *a: None)
+    g.sess = type("Sess", (), {"run": lambda self, out, feed: [np.zeros((1, 90), np.float32)] * 2})()
+    monkeypatch.setattr(gaze, "crop", lambda *a: np.zeros((1, 3, 448, 448), np.float32))
+    monkeypatch.setattr(gaze, "hypr", lambda q: {"x": 640, "y": 360})
+    pt = type("Pt", (), {"x": np.float32(0.5), "y": np.float32(0.4)})()
+    bs = {f"eyeLook{d}{s}": np.float32(0.1) for d in ("In", "Out", "Up", "Down") for s in ("Left", "Right")}
+    head = (np.float64(3.0), np.float64(-2.0), *np.array([0.1, 0.2, 40.0], np.float32))
+    now = time.time()
+    g._landmarks(now, np.zeros((360, 640, 3), np.uint8), [pt] * 478, bs, head)
+    g._click(now)
+    g.poll(now + 0.2)
+    assert recorded == ["calib.gaze"]
+    (s,) = store.calib("gaze", 10)
+    assert (s["x"], s["y"]) == (640, 360) and len(s["f"]) == 19 and all(type(v) is float for v in s["f"])
+    store.close()
 
 
 def test_gaze_ridge_and_screen_shares():

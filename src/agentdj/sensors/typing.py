@@ -190,9 +190,18 @@ class TypingSensor(BaseSensor):
         words = len(text.split())
         if words < MIN_WORDS or self.model is None:
             return None
-        e = self._unit(self.model.encode([text])[0])
-        stats = text_stats(text)
-        del text
+        failed = None
+        try:
+            e = self._unit(self.model.encode([text])[0])
+            stats = text_stats(text)
+        except Exception as exc:
+            # an encoder's message may quote its input: only the exception type leaves this block
+            failed = type(exc).__name__
+        finally:
+            del text
+        if failed is not None:
+            self.log(f"minute skipped: the encoder raised {failed}")
+            return None
         sims = self.protos @ e
         label = self.labels[int(sims.argmax())]
         concepts = {c: r(float(e @ a), 3) for c, a in self.axes.items()}

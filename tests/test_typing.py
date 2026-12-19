@@ -109,6 +109,30 @@ def test_typed_text_becomes_derived_values_only(setup):
     assert take["typed"] == row["label"] and "quokkas" not in str(take)
 
 
+def test_an_encoder_error_quoting_its_input_never_reaches_the_log(setup):
+    store, ctx, inp, typing, logs, _ = setup
+
+    class Leaky(FakeModel):
+        def encode(self, texts):
+            raise ValueError(f"cannot tokenize {texts!r}")
+
+    typing.model = Leaky()
+    inp.feed("kbd", key_events(SECRET), 1000.0)
+    assert typing.minute(time.time()) is None
+    assert ctx.typing.take() == "" and store.typed_between(0, 2e9) == []
+    assert logs and not any("quokkas" in m or "hunter2" in m for m in logs)
+    assert any("ValueError" in m for m in logs)
+
+
+def test_typing_fields_in_buckets_hold_labels_and_concepts_only(setup):
+    store, *_ = setup
+    store.declare("typing", TypingSensor.retention)
+    ok = store.add_bucket(1.0, 10, None, True, {"typing": {"typed": "chat", "typed_mood": ["tired", "music"]}})
+    assert store.bucket(ok)["data"] == {"typed": "chat", "typed_mood": ["tired", "music"]}
+    leak = store.add_bucket(2.0, 10, None, True, {"typing": {"typed": SECRET, "typed_mood": ["hunter2"]}})
+    assert store.bucket(leak)["data"] == {}
+
+
 def test_short_minutes_are_dropped_not_kept(setup):
     store, ctx, inp, typing, *_ = setup
     inp.feed("kbd", key_events("ok sure"), 1000.0)

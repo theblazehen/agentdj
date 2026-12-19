@@ -129,26 +129,27 @@ def plan_ahead(
     pick: Pick | None,
     loaded: Mapping[str, Mapping[str, Any]],
     failed: Collection[str],
-    cur_key: str | None,
+    current: str | None,
     now: float,
     stale_s: float = 4 * 3600,
 ) -> Action | None:
     """Exactly one track after the current one: the agent's latest pick or, while there is none, a
     fallback, so a skip never lands on silence.
 
-    `loaded` maps player URLs to the pick they were loaded for (plus "loaded_at"); `failed` holds
-    track keys that could not be loaded. The pick comes first: loading it replaces whatever is
-    ahead. A stream URL older than stale_s is resolved once more; when that fails (its key joins
-    `failed`), the entry counts as nothing ahead."""
+    Tracks are told apart by videoId (two recordings may share title and artist). `loaded` maps
+    player URLs to the pick they were loaded for (plus "loaded_at"); `failed` holds videoIds that
+    could not be loaded; `current` is the videoId of the play under way. The pick comes first:
+    loading it replaces whatever is ahead. A stream URL older than stale_s is resolved once more;
+    when that fails (its videoId joins `failed`), the entry counts as nothing ahead."""
     ahead = st.ahead if st.current else ()  # an idle player keeps finished entries; nothing is ahead
     nxt = loaded.get(ahead[0]) if ahead else None
     stale = nxt is not None and now - nxt.get("loaded_at", 0) > stale_s
-    if stale and nxt.get("key") in failed:
+    if stale and nxt.get("videoId") in failed:
         ahead, nxt, stale = (), None, False
-    upcoming = [loaded.get(u, {}).get("key") for u in ahead]
-    k = pick.key if pick else None
-    if pick and k not in failed and k != cur_key:
-        if upcoming != [k]:
+    upcoming = [loaded.get(u, {}).get("videoId") for u in ahead]
+    v = pick.video_id if pick else None
+    if pick and v not in failed and v != current:
+        if upcoming != [v]:
             return Load(pick)
         if stale:
             return Reresolve(pick)
@@ -166,7 +167,7 @@ def fallback(
     plays: list[Mapping[str, Any]],
     now: float,
     exclude: Collection[str] = (),
-    failed: Collection[str] = (),
+    failed: Collection[str] = (),  # videoIds
     avoid_recent_h: float = 6.0,
     hour_window: int = 3,
     rng: random.Random | None = None,
@@ -192,10 +193,7 @@ def fallback(
     pool = {
         t["videoId"]: t
         for t in plays
-        if t.get("videoId")
-        and t["videoId"] not in skip
-        and track_key(t["title"], t["artist"]) not in failed
-        and good(t)
+        if t.get("videoId") and t["videoId"] not in skip and t["videoId"] not in failed and good(t)
     }
     if not pool:
         return None

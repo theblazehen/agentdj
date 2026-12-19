@@ -110,12 +110,22 @@ Telegraf's exec/execd. The process prints JSON lines: a hello declaring each fie
 retention (passed to the store through `SensorContext.declare`, so it is enforced like any
 sensor's), then readings and optional wakes. `stream` mode keeps one process running (restarted
 with doubling backoff when it exits, killed on stop); `poll` mode runs it every `interval_s` with a
-timeout. Undeclared fields and wrongly typed values are rejected; wake text is sensor text. The
-process runs on the adapter's threads and `take()`/`poll()` only read memory, so it cannot stall
-the tick. Protocol and examples: `docs/exec-sensors.md`.
+timeout. Undeclared fields and wrongly typed values are rejected, and so is a hello declaring a
+field the summary reads by name (`summary.FIELD_TYPES`, e.g. `tempo`, `hr`) with another type;
+wake text is sensor text. The process runs on the adapter's threads and `take()`/`poll()` only
+read memory, so it cannot stall the tick. A watcher thread waits for the process itself, apart
+from its stdout: once it exits, whatever it left in its process group is killed, so a child holding
+stdout open cannot keep a crashed sensor from its restart. Protocol and examples:
+`docs/exec-sensors.md`.
 
 Heavy imports (mediapipe, onnxruntime, model2vec, essentia) happen inside `start()` or the
-analyzer subprocess, so the declared retention of every sensor can be read without them.
+analyzer subprocess, so the declared retention of every sensor can be read without them. The face
+and mic sensors import mediapipe on their own threads, one at a time (`models.import_mediapipe_tasks`):
+concurrent first imports can deadlock on the module lock.
+
+The analyzer runs once per videoId: a load starts it in the background, an `analyze` call for a
+track being analysed waits for that run, and a failure is logged and cached as an error (loads do
+not run it again; an explicit `analyze` does).
 
 ## Configuration
 
@@ -147,9 +157,14 @@ meta(key PK, value)                                              -- schema versi
 
 Track summaries are queries: `summary.summarize()` aggregates a play's buckets with SQLite JSON
 functions (`AVG(json_extract(...))`, `json_each` for time shares and emotion means) and the
-`typed`, `feedback` and `features` tables. When a play ends its summary is frozen into
-`plays.summary`, because aggregated bucket fields are later pruned (see retention). Fallback picks,
-"already played at" marks and learner inputs read `plays`.
+`typed`, `feedback` and `features` tables. Fields it reads by name are read with their type
+(`summary.FIELD_TYPES`); a value of another type counts as missing. Every other stored field (exec
+sensors' fields, face blendshapes, ...) is aggregated generically under `sensors.<sensor>.<field>`:
+numbers their mean, text its most common value, maps the mean per key, lists the share of buckets
+each item is in; the summary line shows them as `| sensor: field value ...`. When a play ends its
+summary is frozen into `plays.summary`, because aggregated bucket fields are later pruned (see
+retention); a summary that cannot be computed falls back to the play's basics, and the play ends
+either way. Fallback picks, "already played at" marks and learner inputs read `plays`.
 
 ## Retention model
 
@@ -164,13 +179,15 @@ The store enforces it: `declare()` registers field ownership (a field belongs to
 `add_bucket()` writes only the `raw` and `aggregated` fields a sensor declared in this run; fields
 it declared in an earlier run, and undeclared fields, are dropped and logged once. A field's stored
 retention only tightens (raw, aggregated, discarded): a looser declaration keeps the stricter one,
-so values already written keep the cleanup they were written under. `prune()` runs hourly and
+so values already written keep the cleanup they were written under, and a tighter one applies to
+values already written too (buckets pruned before are pruned again). `prune()` runs hourly and
 removes every non-raw field from buckets older than the window. `Poll.live` values and everything
 on the bus are never stored.
 
 Sensor text: what a sensor adds to a wake (`Poll.context`, `Candidate.detail`, such as the room
 recorder's latest line) is stored in `wakes.extra`, delivered after the wake text, left out of the
-daemon's log, and removed by `prune()` once older than `[retention] sensor_text_h` (default 6).
+daemon's log, and removed by `prune()` once older than `[retention] sensor_text_h` (default 6). The
+importer moves the room transcript lines of the prototype's `track` and `overheard` wakes there too.
 
 Typing: characters typed are kept in memory only (`TypingTap`), capped at 20 000 characters, and
 only while a typing sensor runs: it opens the tap once its model has loaded and closes it (dropping
@@ -181,8 +198,10 @@ that can hold the text, and `Store.add_typed` checks every value against the der
 (`check_typed`): labels and score names from the typing sensor's fixed label set, concept names
 from its concept set, numbers where numbers belong, topic entries single tokens without
 whitespace. The importer applies the same schema to the typing values in imported track summaries
-and keeps only the keys a summary has. The text is never logged, published to a wake, or written to
-a bucket.
+and keeps only the keys a summary has. The typing bucket fields are checked where buckets are
+written, live or imported (`store.FIELD_CHECKS`): `typed` must be a typing label and `typed_mood`
+a list of concept names. An encoder failure is logged by exception type only, since its message
+may quote the input. The text is never logged, published to a wake, or written to a bucket.
 
 ## Wake rules
 
@@ -201,17 +220,20 @@ play changes. Thresholds come from `[wakes]`.
 | `away` | camera works, no face for `away_s` (180 s), music playing | once until back; while paused the flag is set silently |
 | `back` | face again after `away`; only while playing | with `away` |
 | `feedback` | like / dislike (+ skip) / say from the listener, naming the track and position the command found (a skip in the same command does not change them); stored with that play | every time |
-| `load_failed` | resolving a pick failed, or the player ended the entry in an error before it ever played | once per failure (the key joins the failed set) |
-| sensor candidate (e.g. `overheard`) | a sensor raises it; delivered only while playing and at most once per `gap_s` (600 s) per kind, otherwise stored silently | per kind |
+| `load_failed` | resolving a pick failed, or the player ended the entry in an error before it ever played | once per failure (the videoId joins the failed set) |
+| sensor candidate (e.g. `overheard`) | a sensor raises it; delivered only while playing and at most once per `gap_s` (600 s) per kind, otherwise (paused, no player) stored silently | per kind |
 
 ## Queue behaviour
 
+- Tracks are told apart by videoId, not by title and artist (two recordings can share them):
+  planning, adopting a fallback, consuming the pick, the failed set and `now` all compare videoIds.
 - Exactly one track ahead of the current one. `plan_ahead()` decides, each tick: the agent's pick
   first, loaded unless it is already the one entry ahead, is the current track, or failed (loading
   replaces whatever is ahead); a fallback ahead that already is the pick is adopted (relabel, no
   reload); an entry ahead whose URL is older than `stale_url_h` (4 h) is resolved again, once: if
-  that fails, its key joins the failed set and the entry counts as nothing ahead; with nothing
-  ahead, a fallback is loaded.
+  that fails, its videoId joins the failed set and the entry counts as nothing ahead; with nothing
+  ahead, a fallback is loaded. A tick plans only when no load finished since it read the player
+  (it would plan against a playlist that has changed).
 - Fallback pool: plays liked, called a banger, or heard through (>= 85 %, natural end, face >= 0.5)
   with focus (kpm >= 60 or smile >= 0.04); never anything skipped or disliked, not played in the
   last 6 h, preferably first played within 3 h of this hour of day.
@@ -223,7 +245,8 @@ play changes. Thresholds come from `[wakes]`.
 - The pick is consumed (cleared from `queue`) when its play starts, only if it is still the same
   pick.
 - `now` (the agent's skip) waits up to 40 s for the agent's pick to be the entry ahead, and refuses
-  to skip when the pick failed to load; if the pick is already playing it does not skip.
+  to skip when the pick failed to load; if the pick is already playing, also by the time the
+  command runs, it does not skip, and says so (`skipped: false`).
 - `load_next` restarts an idle player (a skip past the last entry leaves mpv idle).
 - A skip (listener, dislike + skip, or `now`) with nothing loaded ahead would be ignored by mpv: it
   is held and fires as soon as any entry is ahead (a fallback, or the pick once resolved). A held
@@ -249,7 +272,10 @@ The player reports `natural`, `skip` or `error` per entry (mpv `end-file` reason
 `error`; an event for an entry not listed yet is kept until it is) and declares each as `exact`.
 The daemon refines a reported skip with its own commands: `user_skip`, `dislike_skip`,
 `agent_skip`; a skip it did not issue is `skipped_via_player_controls`. A command only claims the
-play the player is on at that moment, and a reported natural end or error wins over it. When no
+play the player is on at that moment: like, dislike, say, skip and `now` first read the player and
+bring the plays up to date (an entry that started since the last tick becomes the current play),
+so feedback and the skip land on the same, current track. A reported natural end or error wins
+over a command. When no
 report exists (the player restarted), it falls back to the prototype's heuristic (natural when
 within 15 s of the end) and records `end_reliability = "heuristic"`. Imported plays record
 `imported`. The learner scores `agent_skip`, `skipped_via_player_controls` and `error` only through
@@ -264,9 +290,11 @@ Every wake is a row in `wakes`; its id is the cursor.
 2. With `agentdj mcp --claude-channel`, the server declares the experimental `claude/channel`
    capability and also sends `notifications/claude/channel` with `{content: text, meta: {kind,
    wake_id}}`.
-3. The MCP `wait` tool long-polls the daemon (in 5 s slices) for up to 290 s, a deadline that also
-   covers waiting for an overlapping `wait` call, and returns the wakes since its cursor, or
-   "nothing yet", so client tool deadlines never hit. A call cancelled by the client
+3. The MCP `wait` tool long-polls the daemon (in 5 s slices) for up to 290 s, counted from when
+   the call arrived; the deadline also covers waiting for an overlapping `wait` call and bounds
+   every socket call to the daemon. Each `wait` runs on its own thread, so waits never occupy the
+   workers other tools use. It returns the wakes since its cursor, or "nothing yet", so client
+   tool deadlines never hit. A call cancelled by the client
    (`notifications/cancelled`) gets no reply and leaves its wakes for the next call. The push
    stream and the wait tool keep separate in-memory cursors that start at the newest wake when the
    server starts.
@@ -295,7 +323,8 @@ the documented install command and pulls nothing.
 - Fallback plays are labelled "NOT an agent pick tag=fallback" (the prototype counted them as
   agent picks).
 - The keyboard-bug cutoff the prototype hard-coded for keys/min in the reward is the
-  `[learner.bandit] kpm_valid_after` setting (default 0).
+  `[learner.bandit] kpm_valid_after` setting (default 0; set it for imported history, see the
+  README).
 - Optional sections of the summary line (face, room, gaze, typing kind) appear when any of their
   sensors reported, not when the row has the key.
 - Imported wakes are history (`notify = 0`) and are never delivered again.

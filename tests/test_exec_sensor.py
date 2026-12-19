@@ -125,12 +125,31 @@ def test_crashed_stream_restarts_with_backoff(env, tmp_path):
     assert logged(logs, "exited; restarting in 0.1s") and logged(logs, "exited; restarting in 0.4s")
 
 
+def test_crash_that_leaves_a_child_holding_stdout_still_restarts(env, tmp_path):
+    _, logs, make = env
+    pids = tmp_path / "pids"
+    s = make(
+        f"""
+        import subprocess
+        child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])  # inherits stdout
+        open({str(pids)!r}, "a").write(f"{{child.pid}}\\n")
+        say({HELLO!r})
+        sys.exit(1)
+    """,
+        backoff_s=0.1,
+    )
+    until(lambda: s.starts >= 2 and logged(logs, "exited; restarting"), timeout=8)
+    first = int(pids.read_text().split()[0])
+    until(lambda: not Path(f"/proc/{first}").exists() or "Z" in Path(f"/proc/{first}/stat").read_text().split()[2])
+
+
 @pytest.mark.parametrize(
     ("first", "why"),
     [
         ('say({"t": 1, "fields": {"temp": 1}})', "first line must be"),
         ('say({"hello": {"name": "demo", "fields": {"temp": {"type": "number", "retention": "forever"}}}})', "needs a"),
         ('print("hello there", flush=True)', "not JSON"),
+        ('say({"hello": {"name": "demo", "fields": {"tempo": {"type": "text", "retention": "raw"}}}})', "built-in"),
         ("sys.exit(0)", "printed no hello line"),
     ],
 )

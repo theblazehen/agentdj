@@ -103,8 +103,9 @@ class Client:
         self.rid = 0
         self.lock = threading.Lock()
 
-    def _connect(self) -> None:
+    def _connect(self, timeout: float) -> None:
         s = socket.socket(socket.AF_UNIX)
+        s.settimeout(timeout)
         try:
             s.connect(self.path)
         except OSError as e:
@@ -115,12 +116,13 @@ class Client:
         self.sock, self.rf = s, s.makefile("rb")
 
     def call(self, method: str, timeout: float | None = None, **params: Any) -> Any:
+        timeout = self.timeout if timeout is None else timeout
         with self.lock:
             if self.sock is None:
-                self._connect()
+                self._connect(timeout)
             assert self.sock is not None
             self.rid += 1
-            self.sock.settimeout(timeout or self.timeout)
+            self.sock.settimeout(timeout)
             try:
                 self.sock.sendall(json.dumps({"id": self.rid, "method": method, "params": params}).encode() + b"\n")
                 line = self.rf.readline()

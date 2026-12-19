@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import threading
 import urllib.request
 from pathlib import Path
 
@@ -27,3 +28,14 @@ def model_path(name: str, directory: str | None = None) -> str:
         urllib.request.urlretrieve(URLS[name], tmp)
         tmp.replace(p)
     return str(p)
+
+
+_MEDIAPIPE_IMPORT = threading.Lock()
+
+
+def import_mediapipe_tasks() -> None:
+    """Import mediapipe.tasks, one thread at a time. The face and mic sensors import it on their
+    own threads at start; concurrent first imports can deadlock on the module lock and kill one
+    sensor. Called from those threads, so a minimal install never imports mediapipe."""
+    with _MEDIAPIPE_IMPORT:
+        import mediapipe.tasks.python  # noqa: F401

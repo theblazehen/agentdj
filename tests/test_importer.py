@@ -45,16 +45,17 @@ def test_import(src, store):
         "plays": 2,
         "feedback": 2,
         "features": 2,
-        "buckets": 5,
-        "wakes": 2,
+        "buckets": 6,
+        "wakes": 3,
         "events": 4,
         "typed": 2,
         "calib": 2,
     }
-    assert out["dropped_fields"] == {"weird_debug": 1}
+    assert out["dropped_fields"] == {"weird_debug": 1, "typed (value)": 1, "typed_mood (value)": 1}
 
     per_play = {r["play_id"]: r["n"] for r in store.q("SELECT play_id, COUNT(*) AS n FROM buckets GROUP BY play_id")}
-    assert per_play == {None: 1, 1: 3, 2: 1}
+    assert per_play == {None: 2, 1: 3, 2: 1}
+    assert "hunter2" not in store.last_bucket()["data"].values()
     first = store.bucket(1)["data"]
     assert first["bs"] == {"jawOpen": 0.01} and first["hr_skip"] == {"moving": 2} and first["typed"] == "chat"
     assert "weird_debug" not in first
@@ -79,6 +80,17 @@ def test_import(src, store):
 
     with pytest.raises(ValueError, match="already imported"):
         import_dir(store, src, log=lambda m: None)
+
+
+def test_imported_room_transcript_lines_expire_like_live_sensor_text(src, store):
+    import_dir(store, src, log=lambda m: None)
+    rows = {r["kind"]: dict(r) for r in store.q("SELECT kind, text, extra FROM wakes")}
+    assert rows["track"]["text"] == "now: Our Demons (feat. Aja Volkman) — The Glitch Mob (5:16). Queue the next one."
+    assert rows["track"]["extra"].startswith(" || room (transcript runs 3 min behind)")
+    assert rows["overheard"]["text"] == "music talk in the room transcript (runs minutes behind; may be lyrics)"
+    assert "that song again" in rows["overheard"]["extra"]
+    store.prune(now=1797332400.0 + 7 * 3600)
+    assert not any("Voice 12" in (r["text"] + (r["extra"] or "")) for r in store.q("SELECT text, extra FROM wakes"))
 
 
 def test_import_then_prune_keeps_play_summaries(src, store):

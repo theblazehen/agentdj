@@ -24,7 +24,7 @@ def playing(ahead=()):
 
 
 def test_loads_the_agents_pick_when_it_is_not_ahead():
-    assert plan_ahead(playing(), PICK, {}, set(), "Voodoo People — The Prodigy", NOW) == Load(PICK)
+    assert plan_ahead(playing(), PICK, {}, set(), "aaaaaaaaaa1", NOW) == Load(PICK)
 
 
 def test_agents_pick_replaces_a_loaded_fallback():
@@ -54,9 +54,9 @@ def test_a_new_pick_replaces_a_stale_entry_without_resolving_it_again():
 
 def test_stale_entry_that_failed_to_resolve_counts_as_nothing_ahead():
     loaded = {"fake://fb": {**FB, "loaded_at": NOW - 5 * 3600}}
-    assert plan_ahead(playing(["fake://fb"]), None, loaded, {FB["key"]}, None, NOW) == NeedFallback()
+    assert plan_ahead(playing(["fake://fb"]), None, loaded, {FB["videoId"]}, None, NOW) == NeedFallback()
     stale_pick = {"fake://opus": {**PICK.as_dict(), "key": PICK.key, "loaded_at": NOW - 5 * 3600}}
-    assert plan_ahead(playing(["fake://opus"]), PICK, stale_pick, {PICK.key}, None, NOW) == NeedFallback()
+    assert plan_ahead(playing(["fake://opus"]), PICK, stale_pick, {PICK.video_id}, None, NOW) == NeedFallback()
 
 
 def test_fallback_when_nothing_is_queued_and_nothing_ahead():
@@ -64,17 +64,26 @@ def test_fallback_when_nothing_is_queued_and_nothing_ahead():
 
 
 def test_failed_pick_falls_back():
-    assert plan_ahead(playing(), PICK, {}, {PICK.key}, None, NOW) == NeedFallback()
+    assert plan_ahead(playing(), PICK, {}, {PICK.video_id}, None, NOW) == NeedFallback()
 
 
 def test_pick_equal_to_current_track_is_not_loaded_again():
     st = PlayerState("playing", PICK.key, 10, 540, "fake://opus", ())
-    assert plan_ahead(st, PICK, {}, set(), PICK.key, NOW) == NeedFallback()
+    assert plan_ahead(st, PICK, {}, set(), PICK.video_id, NOW) == NeedFallback()
 
 
 def test_idle_player_has_nothing_ahead_even_with_finished_entries():
     st = PlayerState("stopped", None, 0, 0, None, ("fake://old",))
-    assert plan_ahead(st, PICK, {"fake://old": {"key": PICK.key, "loaded_at": NOW}}, set(), None, NOW) == Load(PICK)
+    assert plan_ahead(st, PICK, {"fake://old": {"videoId": PICK.video_id, "loaded_at": NOW}}, set(), None, NOW) == Load(
+        PICK
+    )
+
+
+def test_tracks_are_told_apart_by_video_id_not_metadata():
+    other = Pick("eeeeeeeeee5", "Teardrop", "Massive Attack", 330, "", "the live recording")
+    assert plan_ahead(playing(["fake://fb"]), other, {"fake://fb": FB}, set(), None, NOW) == Load(other)
+    same_title = PlayerState("playing", "Teardrop — Massive Attack", 10, 330, "fake://cur", ())
+    assert plan_ahead(same_title, other, {}, set(), "ccccccccc_3", NOW) == Load(other)
 
 
 def test_fallback_ahead_is_kept_while_nothing_is_queued():
@@ -111,7 +120,7 @@ def test_fallback_pool_rules():
     ]
     picked = {fallback(plays, NOW, rng=random.Random(i)).video_id for i in range(60)}
     assert picked == {"liked", "banger", "focused"}
-    fb = fallback(plays, NOW, exclude={"liked", "banger"}, failed={"focused — A"})
+    fb = fallback(plays, NOW, exclude={"liked", "banger"}, failed={"focused"})
     assert fb is None
     assert fallback(plays, NOW, exclude={"banger", "focused"}).tag == "fallback"
 

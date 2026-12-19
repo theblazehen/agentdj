@@ -47,6 +47,12 @@ def fmt_status(res: dict) -> str:
     return "\n".join(out)
 
 
+def fmt_skip(res: dict) -> str:
+    if res.get("skipped") is False:
+        return f"not skipped: {res.get('track') or 'the pick'} is already playing"
+    return f"skipped {res.get('track') or '(nothing playing)'}"
+
+
 def fmt_queue(res: dict) -> str:
     lines = [fmt_hit(h) for h in res["hits"]]
     if res.get("refused"):
@@ -199,7 +205,8 @@ def run(a: argparse.Namespace, c: Client) -> int:
     elif cmd == "import":
         print(json.dumps(c.call("import", timeout=3600, path=str(Path(a.dir).expanduser().resolve()))))
     elif cmd in ("skip", "now"):
-        c.call("skip", timeout=60, by="listener" if cmd == "skip" else "agent")  # `now` waits for the pick to load
+        # `now` waits for the pick to load
+        print(fmt_skip(c.call("skip", timeout=60, by="listener" if cmd == "skip" else "agent")))
     elif cmd in ("like", "dislike", "say"):
         params: dict[str, Any] = {"text": a.text} if cmd == "say" else {"skip": a.skip} if cmd == "dislike" else {}
         c.call("feedback", kind=cmd, **params)

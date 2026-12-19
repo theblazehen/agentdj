@@ -2,8 +2,9 @@
 
 Reads tracks, features, events (buckets, wakes, commands, loads, marks), typed and gaze_calib.
 The source directory is only ever opened for reading. Bucket fields go through the same retention
-filter as live buckets, with the retention every known sensor plugin declares; track summaries keep
-only the keys a summary has now, and typing values only when they pass the derived-only schema.
+filter and value checks as live buckets, with the retention every known sensor plugin declares;
+track summaries keep only the keys a summary has now, and typing values only when they pass the
+derived-only schema. Room transcript lines in wakes become sensor text (expiring wakes.extra).
 """
 
 from __future__ import annotations
@@ -17,7 +18,7 @@ from pathlib import Path
 from typing import Any
 
 from agentdj.plugins import Retention, load_plugin, plugin_names, track_key
-from agentdj.store import TYPED_KEYS, Store, check_typed, check_typing_fold
+from agentdj.store import FIELD_CHECKS, TYPED_KEYS, Store, check_typed, check_typing_fold
 from agentdj.summary import SUMMARY_KEYS
 
 EVENT_KINDS = ("cmd", "loaded", "mark", "handoff")
@@ -55,6 +56,16 @@ def _summary(t: Mapping[str, Any], dropped: Counter[str]) -> dict[str, Any]:
         else:
             out[k] = v
     return out
+
+
+def _wake_text(kind: str, text: str) -> tuple[str, str]:
+    """A prototype wake's text split into the part kept and the sensor text (room transcript
+    lines), which goes to wakes.extra and so expires after sensor_text_h like a live wake's."""
+    if kind == "overheard":  # "music talk in the room transcript (...): SPEAKER at HH:MM: "QUOTE"; ..."
+        head, sep, quotes = text.partition("): ")
+        return (head + ")", ": " + quotes) if sep else ("overheard", ": " + text)
+    i = text.find(" || room")  # the track wake's room context line: " || room (...) ...; latest: SPEAKER: "QUOTE""
+    return (text, "") if i < 0 else (text[:i], text[i:])
 
 
 def _valid(check: Callable[[Any], None], v: Any) -> bool:
@@ -146,14 +157,17 @@ def import_dir(
                 for k, v in e.items():
                     if k in ("t", "dur", "track", "playing"):
                         continue
-                    if k in owner:
-                        contrib[owner[k]][k] = v
-                    else:
+                    if k not in owner:
                         dropped[k] += 1
+                    elif (check := FIELD_CHECKS.get(k)) and v is not None and not check(v):
+                        dropped[f"{k} (value)"] += 1  # e.g. typed text where a typing label belongs
+                    else:
+                        contrib[owner[k]][k] = v
                 store.add_bucket(t, e["dur"], play_for(e.get("track"), t), bool(e.get("playing")), contrib)
                 counts["buckets"] += 1
             elif "wake" in e:  # history only: never delivered again
-                store.add_wake(t, e["wake"], e.get("text", ""), notify=False)
+                text, extra = _wake_text(e["wake"], e.get("text", ""))
+                store.add_wake(t, e["wake"], text, notify=False, extra=extra)
                 counts["wakes"] += 1
             else:
                 kind = next((k for k in EVENT_KINDS if k in e), None)
