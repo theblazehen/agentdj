@@ -66,6 +66,7 @@ def test_import(src, store):
     assert store.features("XlppZKMYNys") == {"error": "ValueError: no audio"}
     assert [e["kind"] for e in store.events()] == ["loaded", "cmd", "mark", "handoff"]
     assert len(store.typed_between(0, 2e9)) == 2 and store.calib("gaze", 10)[1]["x"] == 6192
+    assert out["blocked"] == 2 and store.blocked() == {"la dispute": "La Dispute", "nf": "NF"}
 
     plays = store.plays()
     assert [p["ended"] for p in plays] == ["natural", "user_skip"]

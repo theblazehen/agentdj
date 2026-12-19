@@ -17,7 +17,7 @@ from typing import Any
 from agentdj.plugins import FIELD_NAME, Retention
 from agentdj.sensors.typing import CONCEPTS, PROTOTYPES
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT);
@@ -50,6 +50,7 @@ CREATE INDEX IF NOT EXISTS typed_t ON typed(t);
 CREATE TABLE IF NOT EXISTS calib(id INTEGER PRIMARY KEY, t REAL NOT NULL, kind TEXT NOT NULL, data TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS loaded(url TEXT PRIMARY KEY, data TEXT NOT NULL, loaded_at REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS queue(slot TEXT PRIMARY KEY, data TEXT NOT NULL, t REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS blocked(key TEXT PRIMARY KEY, name TEXT NOT NULL, t REAL NOT NULL);
 """
 
 # Derived per-minute typing values; there is deliberately no column for the text itself, and every
@@ -225,8 +226,11 @@ class Store:
         it addresses one key of a bucket's JSON. A field belongs to one sensor; declaring it from
         another sensor is an error. A field's retention only ever tightens (raw, aggregated,
         discarded): a looser declaration keeps the stricter one it had, and a tighter one applies to
-        the values already stored too (the next prune removes them from old buckets)."""
+        the values already stored too (the next prune removes them from old buckets). The whole
+        declaration is checked before any of it applies: one that is refused changes nothing."""
         with self.lock:
+            plan: list[tuple[str, str, bool]] = []  # (field, retention, tightened from raw)
+            kept: list[str] = []
             for name, ret in retention.items():
                 if not isinstance(name, str) or not FIELD_NAME.fullmatch(name):
                     raise ValueError(f"{sensor}: field name {name!r} is not a letter or _ then letters, digits, _")
@@ -236,17 +240,22 @@ class Store:
                 if owner and owner[0] != sensor:
                     raise ValueError(f"field {name!r} of {sensor} is already declared by {owner[0]}")
                 if owner and STRICTNESS[owner[1]] > STRICTNESS[ret]:
-                    self.log(f"store: {sensor}.{name} declared {ret}; keeping {owner[1]} as declared before")
+                    kept.append(f"store: {sensor}.{name} declared {ret}; keeping {owner[1]} as declared before")
                     ret = owner[1]  # type: ignore[assignment]
-                elif owner and owner[1] == "raw" and ret != "raw":
-                    # tightened: buckets already pruned still hold the raw values; prune them again
-                    self.db.execute(
-                        "UPDATE buckets SET pruned = 0 WHERE pruned = 1 AND json_type(data, ?) IS NOT NULL",
-                        (f'$."{name}"',),
-                    )
-                self.db.execute("INSERT OR REPLACE INTO fields VALUES (?, ?, ?)", (name, sensor, ret))
+                plan.append((name, ret, bool(owner and owner[1] == "raw" and ret != "raw")))
+            with self.tx():
+                for name, ret, tightened in plan:
+                    if tightened:  # buckets already pruned still hold the raw values; prune them again
+                        self.db.execute(
+                            "UPDATE buckets SET pruned = 0 WHERE pruned = 1 AND json_type(data, ?) IS NOT NULL",
+                            (f'$."{name}"',),
+                        )
+                    self.db.execute("INSERT OR REPLACE INTO fields VALUES (?, ?, ?)", (name, sensor, ret))
+            for name, ret, _ in plan:
                 self._fields[name] = (sensor, ret)
                 self._allowed[name] = sensor
+        for msg in kept:
+            self.log(msg)
 
     def fields(self) -> dict[str, tuple[str, Retention]]:
         """Every field ever declared: name -> (sensor, retention)."""
@@ -291,11 +300,12 @@ class Store:
             (t, dur, play_id, int(playing), json.dumps(data)),
         )
 
-    def prune(self, now: float) -> int:
+    def prune(self, now: float, keep_play: int | None = None) -> int:
         """Remove aggregated fields (and fields that were aggregated before being discarded) from
         buckets older than the retention window, and sensor text from wakes older than
-        sensor_text_h. Returns the number of buckets pruned. One transaction: a bucket is marked
-        pruned only once every such field is gone from it."""
+        sensor_text_h. Returns the number of buckets pruned. The buckets of `keep_play` (the play
+        still open, whose summary is not frozen yet) wait until a prune after it has ended. One
+        transaction: a bucket is marked pruned only once every such field is gone from it."""
         with self.tx():
             self.db.execute(
                 "UPDATE wakes SET extra = NULL WHERE extra IS NOT NULL AND t < ?", (now - self.sensor_text_s,)
@@ -303,15 +313,15 @@ class Store:
             agg = [f'$."{n}"' for n, (_, ret) in self._fields.items() if ret != "raw"]
             if not agg:
                 return 0
-            cutoff = now - self.aggregated_s
+            where = "pruned = 0 AND t < ? AND (play_id IS NULL OR play_id != ?)"
+            params = (now - self.aggregated_s, -1 if keep_play is None else keep_play)
             for i in range(0, len(agg), PRUNE_BATCH):
                 batch = agg[i : i + PRUNE_BATCH]
                 self.db.execute(
-                    f"UPDATE buckets SET data = json_remove(data, {', '.join('?' for _ in batch)}) "
-                    "WHERE pruned = 0 AND t < ?",
-                    (*batch, cutoff),
+                    f"UPDATE buckets SET data = json_remove(data, {', '.join('?' for _ in batch)}) WHERE {where}",
+                    (*batch, *params),
                 )
-            return self.db.execute("UPDATE buckets SET pruned = 1 WHERE pruned = 0 AND t < ?", (cutoff,)).rowcount
+            return self.db.execute(f"UPDATE buckets SET pruned = 1 WHERE {where}", params).rowcount
 
     def bucket(self, bucket_id: int) -> dict:
         r = self.q("SELECT * FROM buckets WHERE id = ?", (bucket_id,))[0]
@@ -527,3 +537,19 @@ class Store:
     def pick(self) -> dict | None:
         rows = self.q("SELECT data FROM queue WHERE slot = 'next'")
         return json.loads(rows[0]["data"]) if rows else None
+
+    # -- blocked artists: never a fallback pick
+
+    def block(self, name: str, t: float) -> None:
+        name = name.strip()
+        if not name:
+            raise ValueError("artist name is empty")
+        self.x("INSERT OR IGNORE INTO blocked VALUES (?, ?, ?)", (name.casefold(), name, t))
+
+    def unblock(self, name: str) -> bool:
+        with self.lock:
+            return self.db.execute("DELETE FROM blocked WHERE key = ?", (name.strip().casefold(),)).rowcount > 0
+
+    def blocked(self) -> dict[str, str]:
+        """Case-folded name -> the name as it was blocked."""
+        return {r["key"]: r["name"] for r in self.q("SELECT key, name FROM blocked ORDER BY name")}

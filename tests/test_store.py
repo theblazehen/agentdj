@@ -252,3 +252,27 @@ def test_tightened_retention_reaches_buckets_pruned_before(tmp_path):
     s.prune(now=10 * 86400)
     assert s.bucket(old)["data"] == {}
     s.close()
+
+
+def test_a_refused_declaration_changes_nothing(tmp_path):
+    s = Store(tmp_path / "r.db", aggregated_days=1, log=lambda m: None)
+    s.declare("a", {"x": "raw"})
+    s.declare("b", {"y": "raw"})
+    old = s.add_bucket(1.0, 10, None, True, {"a": {"x": 1}})
+    with pytest.raises(ValueError, match="already declared by b"):
+        s.declare("a", {"x": "discarded", "y": "raw"})  # tightens x, then collides on y
+    s.prune(now=10 * 86400)
+    assert s.retention("x") == "raw" and s.bucket(old)["data"] == {"x": 1}
+    s.close()
+    s = Store(tmp_path / "r.db", aggregated_days=1, log=lambda m: None)
+    assert s.retention("x") == "raw"
+    s.close()
+
+
+def test_buckets_of_the_open_play_are_pruned_only_after_it_ends(store):
+    store.declare("a", {"x": "aggregated"})
+    b = store.add_bucket(1.0, 10, 7, True, {"a": {"x": 1}})
+    assert store.prune(now=10 * 86400, keep_play=7) == 0
+    assert store.bucket(b)["data"] == {"x": 1}
+    assert store.prune(now=10 * 86400) == 1
+    assert store.bucket(b)["data"] == {}

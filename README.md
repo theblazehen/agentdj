@@ -105,7 +105,8 @@ Restart=on-failure
 WantedBy=default.target
 ```
 
-History from the `~/Projects/dj` prototype can be imported once (its files are only read):
+History from the `~/Projects/dj` prototype, its blocked artists included, can be imported once
+(its files are only read):
 
 ```sh
 agentdj import ~/Projects/dj/data
@@ -133,6 +134,8 @@ agentdj history -n 10
 agentdj like | dislike [--skip] | skip | say "too screechy"
 agentdj pause | vol -5 | now            # now: the agent skips to its pick, once that has loaded
 agentdj mark "coffee"
+agentdj block "The Glitch Mob"          # never auto-pick this artist as a fallback (--remove
+                                        # unblocks; no artist lists the blocked ones)
 agentdj lanes | reward -n 15 | ntest probe-a 'probe-b*' --metric kpm
 agentdj wait --timeout 3500             # block until the next wakes; the cursor persists and
                                         # moves only once the wakes are printed
@@ -148,7 +151,7 @@ agentdj mcp --claude-channel   # also push wakes as Claude Code channel events
 ```
 
 Tools: `status`, `queue`, `search`, `analyze`, `similar`, `history`, `feedback`, `skip`, `pause`,
-`volume`, `wait`. Resources: `agentdj://plays/recent`, `agentdj://notes`.
+`volume`, `wait`, `block`. Resources: `agentdj://plays/recent`, `agentdj://notes`.
 
 Wakes reach the agent in one of three ways:
 

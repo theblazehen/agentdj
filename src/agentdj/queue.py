@@ -12,7 +12,7 @@ from collections.abc import Collection, Mapping
 from dataclasses import dataclass
 from typing import Any
 
-from agentdj.plugins import PlayerState, Track, track_key
+from agentdj.plugins import PlayerState, Track, artist_keys, track_key
 
 VIDEO_ID = re.compile(r"[\w-]{11}")
 
@@ -171,15 +171,20 @@ def fallback(
     avoid_recent_h: float = 6.0,
     hour_window: int = 3,
     rng: random.Random | None = None,
+    blocked: Collection[str] = (),  # case-folded artist names (Store.blocked)
 ) -> Pick | None:
     """A track that went well before: liked, called a banger, or heard through at the desk with
-    good focus or a smile. Never one ever skipped or disliked, nothing from the last avoid_recent_h,
-    preferably one first played within hour_window hours of this time of day."""
+    good focus or a smile. Never one ever skipped or disliked, nothing by a blocked artist (alone
+    or with others), nothing from the last avoid_recent_h, preferably one first played within
+    hour_window hours of this time of day."""
     rng = rng or random.Random()
+    blocked = set(blocked)
     bad = {
         t["videoId"]
         for t in plays
-        if "dislike" in (t.get("feedback") or []) or t.get("ended") in ("user_skip", "dislike_skip")
+        if "dislike" in (t.get("feedback") or [])
+        or t.get("ended") in ("user_skip", "dislike_skip")
+        or (blocked and artist_keys(t.get("artist") or "") & blocked)
     }
     recent = {t["videoId"] for t in plays if t["start"] > now - avoid_recent_h * 3600}
     skip = bad | recent | set(exclude)

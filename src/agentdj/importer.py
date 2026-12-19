@@ -1,6 +1,7 @@
 """Import the prototype's history (`data/*.jsonl` of ~/Projects/dj) into the store.
 
-Reads tracks, features, events (buckets, wakes, commands, loads, marks), typed and gaze_calib.
+Reads tracks, features, events (buckets, wakes, commands, loads, marks), typed, gaze_calib and
+blocked_artists.json (artists never to auto-pick).
 The source directory is only ever opened for reading. Bucket fields go through the same retention
 filter and value checks as live buckets, with the retention every known sensor plugin declares;
 track summaries keep only the keys a summary has now, and typing values only when they pass the
@@ -193,6 +194,19 @@ def import_dir(
         for row in _lines(src / "gaze_calib.jsonl"):
             store.add_calib("gaze", row["t"], {k: v for k, v in row.items() if k != "t"})
             counts["calib"] += 1
+
+        if (blocked := src / "blocked_artists.json").exists():
+            try:
+                names = json.loads(blocked.read_text(encoding="utf-8"))
+            except ValueError:
+                names = None
+            if not isinstance(names, list):
+                dropped["blocked_artists.json"] += 1
+                names = []
+            for name in names:
+                if isinstance(name, str) and name.strip():
+                    store.block(name, time.time())
+                    counts["blocked"] += 1
 
         store.set_meta(mark, time.strftime("%Y-%m-%d %H:%M:%S"))
     out = {"source": str(src), **counts, "dropped_fields": dict(dropped)}

@@ -72,7 +72,8 @@ Every line on stdout is one JSON object.
 
    `t` is the Unix time of the reading. Fields the hello did not declare, and values of the wrong
    type, are rejected and logged once. Within a 10 s bucket numbers and maps are averaged and the
-   last text wins.
+   last text wins; a map keeps at most 256 distinct keys per bucket (keys first seen after that are
+   dropped).
 
 3. Optionally, wakes for the agent:
 

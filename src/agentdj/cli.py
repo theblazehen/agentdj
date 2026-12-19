@@ -109,6 +109,10 @@ def fmt_wakes(wakes: list[dict]) -> str:
     return "\n".join(f"WAKE {w['kind']} | {w['text']}" for w in wakes)
 
 
+def fmt_block(res: dict) -> str:
+    return "blocked: " + (", ".join(res["blocked"]) or "nobody")
+
+
 def _wait(c: Client, timeout: float) -> int:
     """Block until the daemon has wakes this consumer hasn't seen, then print them. The cursor is
     kept by the daemon (consumer "cli") and moves only once the wakes are printed, so nothing is
@@ -177,6 +181,9 @@ def build_parser() -> argparse.ArgumentParser:
     w.add_argument("--timeout", type=float, default=3500)
     im = sub.add_parser("import", help="import the prototype's data/*.jsonl history (read only)")
     im.add_argument("dir")
+    b = sub.add_parser("block", help="never auto-pick an artist as a fallback; without ARTIST, list blocked ones")
+    b.add_argument("artist", nargs="?", default="")
+    b.add_argument("--remove", action="store_true", help="unblock ARTIST")
     return ap
 
 
@@ -207,6 +214,8 @@ def run(a: argparse.Namespace, c: Client) -> int:
         return _wait(c, a.timeout)
     elif cmd == "import":
         print(json.dumps(c.call("import", timeout=3600, path=str(Path(a.dir).expanduser().resolve()))))
+    elif cmd == "block":
+        print(fmt_block(c.call("block", artist=a.artist, remove=a.remove)))
     elif cmd in ("skip", "now"):
         # `now` waits for the pick to load
         print(fmt_skip(c.call("skip", timeout=60, by="listener" if cmd == "skip" else "agent")))
@@ -228,7 +237,10 @@ def main(argv: list[str] | None = None) -> int:
     if a.cmd == "daemon":
         from agentdj.daemon import main as daemon_main
 
-        daemon_main()
+        cfg = cfgmod.load()
+        if a.socket:
+            cfg["daemon"]["socket"] = a.socket
+        daemon_main(cfg)
         return 0
     sock = a.socket or cfgmod.load()["daemon"]["socket"]
     if a.cmd == "mcp":

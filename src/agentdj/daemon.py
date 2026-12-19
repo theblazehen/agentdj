@@ -129,7 +129,9 @@ class Daemon:
         # an entry is loaded ahead; dropped when that play ends first
         self.pending_skip: int | None = None
         self.ends: dict[str, Ended] = {}  # player-reported ends by URL
-        self.played_urls: dict[str, None] = {}  # player entries that became a play (ordered set)
+        # player entries whose latest load became a play (ordered set, under lock); a load of a URL
+        # takes it out again, so an error ending that load counts as a failed load
+        self.played_urls: dict[str, None] = {}
         self.failed: dict[str, str] = {}  # videoId -> track key, picks that could not be loaded (under lock)
         self.resolving = threading.Event()
         self.load_gen = 0  # loads finished; a tick plans only when none finished since it read the player
@@ -150,6 +152,7 @@ class Daemon:
         self.pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="analyze")
         self.loop_thread: threading.Thread | None = None
         self.api: ApiServer | None = None
+        self.started: list[Sensor] = []  # sensors start() has started, for stop()
 
     # ------------------------------------------------------------ construction
 
@@ -174,32 +177,43 @@ class Daemon:
     # ------------------------------------------------------------ lifecycle
 
     def start(self, serve: bool = True) -> None:
-        for s in self.sensors:
-            self.store.declare(s.name, s.retention)
-        ctx = SensorContext(self.bus, self.tap, self._record, self.store.calib, self.log, self.store.declare)
-        for s in self.sensors:
-            try:
-                s.start(ctx)
-            except Exception as e:
-                self.log(f"sensor {s.name}: cannot start: {type(e).__name__}: {e}")
+        """Claim the API socket first, so a second daemon stops there before it starts anything;
+        then the sensors, the player, the API and the tick. A failure on the way stops whatever
+        had started."""
         try:
-            self.player.start()
-        except Exception as e:
-            self.player_ok, self.player_error = False, str(e)
-        if serve:
-            self.api = ApiServer(self.cfg["daemon"]["socket"], self.methods())
-            self.api.start()
-        self.loop_thread = threading.Thread(target=self.loop, name="tick", daemon=True)
-        self.loop_thread.start()
+            if serve:
+                self.api = ApiServer(self.cfg["daemon"]["socket"], self.methods())
+            for s in self.sensors:
+                self.store.declare(s.name, s.retention)
+            ctx = SensorContext(self.bus, self.tap, self._record, self.store.calib, self.log, self.store.declare)
+            for s in self.sensors:
+                self.started.append(s)  # stopped on the way out even when its start fails halfway
+                try:
+                    s.start(ctx)
+                except Exception as e:
+                    self.log(f"sensor {s.name}: cannot start: {type(e).__name__}: {e}")
+            try:
+                self.player.start()
+            except Exception as e:
+                self.player_ok, self.player_error = False, str(e)
+            if self.api:
+                self.api.start()
+            self.loop_thread = threading.Thread(target=self.loop, name="tick", daemon=True)
+            self.loop_thread.start()
+        except BaseException:
+            self.stop()
+            raise
         self.log("READY")
 
     def stop(self) -> None:
+        if self.stopping.is_set():
+            return
         self.stopping.set()
         if self.loop_thread:
             self.loop_thread.join(5)
         if self.api:
             self.api.stop()
-        for s in self.sensors:
+        for s in self.started:
             with contextlib.suppress(Exception):
                 s.stop()
         self.pool.shutdown(wait=False, cancel_futures=True)
@@ -216,7 +230,7 @@ class Daemon:
                     self.bucket(now)
                 if now - self.last_prune_at >= 3600:
                     self.last_prune_at = now
-                    self.store.prune(now)
+                    self.store.prune(now, keep_play=self.cur["id"] if self.cur else None)
             except Exception as e:
                 self.log(f"tick: {type(e).__name__}: {e}")
 
@@ -350,11 +364,13 @@ class Daemon:
 
     def _player_ends(self, ended: list[Ended]) -> None:
         """Keep the player's end reports for the plays they end. An entry that ends in an error
-        without ever having become a play could not be played at all: its pick joins the failed
-        set (once) and raises load_failed, so it is not loaded again."""
+        before its load became a play could not be played at all: its pick joins the failed set
+        (once) and raises load_failed, so it is not loaded again."""
         loaded = None
         for e in ended:
-            if e.reason == "error" and e.url not in self.played_urls:
+            with self.lock:
+                played = e.url in self.played_urls
+            if e.reason == "error" and not played:
                 loaded = self.store.loaded() if loaded is None else loaded
                 if meta := loaded.get(e.url):
                     with self.lock:
@@ -455,8 +471,9 @@ class Daemon:
 
     def _sync_play(self, st: PlayerState, now: float) -> NewPlay | None:
         """Close the current play once the player has left it (another entry, or idle), and open a
-        play for a new current entry. On the first read after a start, a play left open by the
-        previous run continues if the player is still on it, and is closed otherwise."""
+        play for a new current entry, named by the player or, while it shows no title yet, by what
+        was stored when the entry was loaded. On the first read after a start, a play left open by
+        the previous run continues if the player is still on it, and is closed otherwise."""
         first, self.first_read = self.first_read, False
         if first and (op := self.store.open_play()) is not None:
             meta = self.store.loaded().get(st.current or "")
@@ -466,29 +483,30 @@ class Daemon:
                 n = self.store.q("SELECT COUNT(*) AS n FROM buckets WHERE play_id = ?", (op["id"],))[0]["n"]
                 self.cur = {**op, "url": st.current, "buckets": n}
                 self._played(st.current)
-                self.log(f"resumed: {st.title}")
+                self.log(f"resumed: {op['key']}")
                 return NewPlay(resumed=True)
             self._close({**op, "url": None, "buckets": 0}, now)
         if self.cur and st.current != self.cur["url"]:
             self._close(self.cur, now)
-        if self.cur is None and st.current and st.title:
-            return self._new_play(st, now, resumed=first)
+        if self.cur is None and st.current:
+            meta = self.store.loaded().get(st.current)
+            if key := st.title or (meta or {}).get("key"):
+                return self._new_play(st, key, meta, now, resumed=first)
         return None
 
     def _played(self, url: str) -> None:
-        self.played_urls[url] = None
-        if len(self.played_urls) > PLAYED_URLS:
-            del self.played_urls[next(iter(self.played_urls))]
+        with self.lock:
+            self.played_urls[url] = None
+            if len(self.played_urls) > PLAYED_URLS:
+                del self.played_urls[next(iter(self.played_urls))]
 
-    def _new_play(self, st: PlayerState, now: float, resumed: bool) -> NewPlay:
-        loaded = self.store.loaded()
-        meta = loaded.get(st.current or "") or next(
-            (v for v in reversed(loaded.values()) if v.get("key") == st.title), None
-        )
+    def _new_play(self, st: PlayerState, key: str, meta: dict | None, now: float, resumed: bool) -> NewPlay:
+        if meta is None:
+            meta = next((v for v in reversed(self.store.loaded().values()) if v.get("key") == key), None)
         prev, self.last_summary = self.last_summary, None
-        title, _, artist = (st.title or "").partition(" — ")
+        title, _, artist = key.partition(" — ")
         cur = {
-            "key": st.title,
+            "key": key,
             "title": meta["title"] if meta else title,
             "artist": meta["artist"] if meta else artist,
             "video_id": meta.get("videoId") if meta else None,
@@ -510,10 +528,10 @@ class Daemon:
         if (q := self.store.pick()) and self._is_current(q["videoId"]):
             self.store.clear_pick(q)
         if resumed:
-            self.log(f"resumed: {st.title}")
+            self.log(f"resumed: {key}")
             return NewPlay(resumed=True)
         text = (
-            f"now: {st.title} ({mmss(cur['length'])}). Queue the next one. || now's "
+            f"now: {key} ({mmss(cur['length'])}). Queue the next one. || now's "
             f"{self._describe(self.store.features(cur['video_id']))}"
         )
         if prev:
@@ -553,7 +571,15 @@ class Daemon:
         elif isinstance(action, NeedFallback) and now >= self.fallback_retry_at:
             fc = self.cfg["fallback"]
             exclude = {cur_vid} if cur_vid else set()
-            fb = fallback(self.store.plays(), now, exclude, failed, fc["avoid_recent_h"], fc["hour_window"])
+            fb = fallback(
+                self.store.plays(),
+                now,
+                exclude,
+                failed,
+                fc["avoid_recent_h"],
+                fc["hour_window"],
+                blocked=self.store.blocked(),
+            )
             if fb:
                 self._start_load(fb, pick_d)
             else:
@@ -587,6 +613,8 @@ class Daemon:
                 return
             now = time.time()
             self.store.set_loaded(url, {**pick.as_dict(), "key": pick.key}, now)
+            with self.lock:  # this load has not played yet, whatever an earlier load of the URL did
+                self.played_urls.pop(url, None)
             self.player.load_next(url, pick.key)
             self.store.add_event(now, "loaded", {"key": pick.key, "tag": pick.tag})
             if self.analyzer and self.store.features(pick.video_id) is None:
@@ -702,11 +730,15 @@ class Daemon:
         st = self.st
         if name in ("like", "dislike", "say", "skip", "now"):
             # act on the play the player is on now: an entry that started since the last tick
-            # becomes the current play first. Without a fresh read the current play is unknown:
-            # what needs it is refused, and `say` is kept without a track.
+            # becomes the current play first. Without a fresh read the current play is unknown,
+            # and so it is while the player is on an entry it has not named yet that we did not
+            # load: what needs it is refused (the previous play is used only when the player has
+            # stopped), and `say` is kept without a track.
             st = self._reconcile(now)
             if st is None and name != "say":
                 raise ValueError(f"{name} not applied: the player cannot be read ({self.player_error})")
+            if st is not None and st.current and self.cur is None and name != "say":
+                raise ValueError(f"{name} not applied: the player is starting an entry it has not named yet; try again")
         cur = None if name == "say" and st is None else self.cur
         on_cur = bool(cur and st and st.status != "stopped" and st.current == cur["url"])
         pos = st.pos if on_cur and st else (cur["last_pos"] if cur else None)
@@ -780,6 +812,7 @@ class Daemon:
             "ack": self.api_ack,
             "notes": self.api_notes,
             "import": self.api_import,
+            "block": self.api_block,
         }
 
     def _played_at(self) -> dict[str, str]:
@@ -976,6 +1009,18 @@ class Daemon:
         p = Path(self.cfg["daemon"]["notes"])
         return {"path": str(p), "text": p.read_text() if p.exists() else ""}
 
+    def api_block(self, artist: str = "", remove: bool = False) -> dict:
+        """Block an artist (or with `remove`, unblock one): a blocked artist's tracks are never a
+        fallback pick, alone or with others. Without an artist, only lists the blocked ones."""
+        changed = None
+        if artist.strip():
+            if remove:
+                changed = self.store.unblock(artist)
+            else:
+                changed = artist.strip().casefold() not in self.store.blocked()
+                self.store.block(artist, time.time())
+        return {"changed": changed, "blocked": list(self.store.blocked().values())}
+
     def api_import(self, path: str) -> dict:
         from agentdj.importer import import_dir
 
@@ -985,8 +1030,8 @@ class Daemon:
 def main(cfg: Mapping[str, Any] | None = None) -> None:
     d = Daemon.from_config(cfg or cfgmod.load())
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))  # supervisors stop with SIGTERM: run stop() too
-    d.start()
     try:
+        d.start()  # stops what it started when it fails
         while True:
             time.sleep(3600)
     except KeyboardInterrupt:

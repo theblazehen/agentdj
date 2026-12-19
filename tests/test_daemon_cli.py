@@ -652,3 +652,89 @@ def test_a_video_id_starting_with_a_hyphen_is_queued_after_double_dash(make_daem
     d = make_daemon(catalog=catalog)
     code, out = run(d, capsys, "queue", "--", "-eeeeeeeee5")
     assert code == 0 and "queued next: Hyphen — Dash" in out
+
+
+def test_commands_land_on_an_entry_that_started_before_its_title_shows(make_daemon):
+    player = FakePlayer()
+    d, tick = manual(make_daemon, player=player)
+    d.store.set_pick(Pick.from_track(TRACKS[0]).as_dict())
+    tick()
+    tick()
+    voodoo = d.cur["id"]
+    d.store.set_pick(Pick.from_track(TRACKS[2]).as_dict())
+    tick()
+    player.untitled.add("fake://ccccccccc_3")
+    player.finish()  # Teardrop starts, its title not shown yet
+    res = d._apply(_Cmd("dislike", {"skip": True}), time.time())
+    assert res["track"] == "Teardrop — Massive Attack" and res["skipped"]
+    assert d.store.feedback_for(voodoo) == []
+    # an entry the daemon did not load and the player has not named: no track to put feedback on
+    player.entries, player.cur = [("file:///elsewhere.mp3", "Elsewhere")], 0
+    player.untitled.add("file:///elsewhere.mp3")
+    for name in ("like", "skip"):
+        with pytest.raises(ValueError, match="has not named yet"):
+            d._apply(_Cmd(name, {}), time.time())
+    assert [r["kind"] for r in d.store.q("SELECT kind FROM feedback")] == ["dislike"]
+
+
+def test_a_url_that_played_before_and_now_fails_to_load_joins_the_failed_set(make_daemon):
+    player, catalog = FakePlayer(), FakeCatalog(TRACKS)
+    d, tick = manual(make_daemon, player=player, catalog=catalog)
+    d.store.set_pick(Pick.from_track(TRACKS[0]).as_dict())
+    tick()
+    tick()
+    player.finish()
+    tick()
+    assert d.cur is None and d.store.plays()[0]["ended"] == "natural"
+    player.unplayable.add("fake://aaaaaaaaaa1")  # the same URL, now refused by the player
+    d.store.set_pick(Pick.from_track(TRACKS[0]).as_dict())
+    for _ in range(4):
+        tick()
+    assert "aaaaaaaaaa1" in d.failed and catalog.resolved.count("aaaaaaaaaa1") == 2
+    assert d.store.q("SELECT COUNT(*) AS n FROM wakes WHERE kind = 'load_failed'")[0]["n"] == 1
+
+
+def test_block_keeps_an_artist_out_of_fallbacks(make_daemon, capsys):
+    d = make_daemon()
+    assert run(d, capsys, "block", "The Glitch Mob")[1] == "blocked: The Glitch Mob\n"
+    run(d, capsys, "block", "NF")
+    assert set(d.store.blocked()) == {"the glitch mob", "nf"}
+    assert run(d, capsys, "block", "the glitch mob", "--remove")[1] == "blocked: NF\n"
+
+
+def test_a_second_daemon_starts_nothing_when_the_socket_is_taken(make_daemon, tmp_path, capsys):
+    d = make_daemon()
+    started: list[str] = []
+    s = FakeSensor("x", {"v": "raw"})
+    s.start = lambda ctx: started.append("x")
+    d2 = Daemon(
+        d.cfg,
+        Store(tmp_path / "other.db", log=lambda m: None),
+        FakePlayer(),
+        FakeCatalog(TRACKS),
+        [s],
+        log=lambda m: None,
+        echo=lambda m: None,
+    )
+    with pytest.raises(ApiError, match="another agentdj daemon"):
+        d2.start()
+    d2.store.close()
+    assert started == [] and run(d, capsys, "status")[0] == 0
+
+
+def test_a_start_that_fails_halfway_stops_the_sensors_it_started(make_daemon, tmp_path):
+    stopped: list[str] = []
+    a, b = FakeSensor("a", {"va": "raw"}), FakeSensor("b", {"vb": "raw"})
+    a.stop = lambda: stopped.append("a")
+
+    def interrupted(ctx):
+        raise KeyboardInterrupt
+
+    b.start = interrupted
+    cfg = make_daemon(serve=False).cfg
+    store = Store(tmp_path / "half.db", log=lambda m: None)
+    d = Daemon(cfg, store, FakePlayer(), FakeCatalog(TRACKS), [a, b], log=lambda m: None, echo=lambda m: None)
+    with pytest.raises(KeyboardInterrupt):
+        d.start(serve=False)
+    d.store.close()
+    assert "a" in stopped and d.loop_thread is None

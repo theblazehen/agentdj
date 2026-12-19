@@ -152,6 +152,7 @@ typed(id PK, t, words, label, topic, topic_sim, concepts, stats, scores, emb BLO
 calib(id PK, t, kind, data JSON)                                 -- e.g. gaze click calibration
 loaded(url PK, data JSON, loaded_at)                             -- player entries -> queued pick
 queue(slot PK, data JSON, t)                                     -- the agent's next pick
+blocked(key PK, name, t)                                         -- artists never auto-picked as fallback
 meta(key PK, value)                                              -- schema version, imports
 ```
 
@@ -173,16 +174,20 @@ Each sensor declares a retention for every field it returns from `take()`:
 - `raw`: stored in the bucket row and kept.
 - `aggregated`: stored in the bucket row for `[retention] aggregated_days` (default 2), then
   removed from the row (`json_remove`); only the per-play aggregate in `plays.summary` survives.
+  The buckets of the play still open are removed from only once it has ended and its summary is
+  frozen, so a long pause or a short window cannot take readings out of its aggregate.
 - `discarded`: never written; may be used live (wakes, `status`) and is then dropped.
 
 The store enforces it: `declare()` registers field ownership (a field belongs to one sensor), and
 `add_bucket()` writes only the `raw` and `aggregated` fields a sensor declared in this run; fields
-it declared in an earlier run, and undeclared fields, are dropped and logged once. A field's stored
+it declared in an earlier run, and undeclared fields, are dropped and logged once. A declaration is
+checked whole before any of it applies, so one that is refused (say, a field another sensor owns)
+changes nothing. A field's stored
 retention only tightens (raw, aggregated, discarded): a looser declaration keeps the stricter one,
 so values already written keep the cleanup they were written under, and a tighter one applies to
 values already written too (buckets pruned before are pruned again). `prune()` runs hourly and
-removes every non-raw field from buckets older than the window. `Poll.live` values and everything
-on the bus are never stored.
+removes every non-raw field from buckets older than the window (except the open play's, see
+above). `Poll.live` values and everything on the bus are never stored.
 
 Sensor text: what a sensor adds to a wake (`Poll.context`, `Candidate.detail`, such as the room
 recorder's latest line) is stored in `wakes.extra`, delivered after the wake text, left out of the
@@ -220,7 +225,7 @@ play changes. Thresholds come from `[wakes]`.
 | `away` | camera works, no face for `away_s` (180 s), music playing | once until back; while paused the flag is set silently |
 | `back` | face again after `away`; only while playing | with `away` |
 | `feedback` | like / dislike (+ skip) / say from the listener, naming the track and position the command found (a skip in the same command does not change them); stored with that play | every time |
-| `load_failed` | resolving a pick failed, or the player ended the entry in an error before it ever played | once per failure (the videoId joins the failed set) |
+| `load_failed` | resolving a pick failed, or the player ended the entry in an error before this load of it became a play | once per failure (the videoId joins the failed set) |
 | sensor candidate (e.g. `overheard`) | a sensor raises it; delivered only while playing and at most once per `gap_s` (600 s) per kind, otherwise (paused, no player) stored silently | per kind |
 
 ## Queue behaviour
@@ -235,10 +240,12 @@ play changes. Thresholds come from `[wakes]`.
   ahead, a fallback is loaded. A tick plans only when no load finished since it read the player
   (it would plan against a playlist that has changed).
 - Fallback pool: plays liked, called a banger, or heard through (>= 85 %, natural end, face >= 0.5)
-  with focus (kpm >= 60 or smile >= 0.04); never anything skipped or disliked, not played in the
-  last 6 h, preferably first played within 3 h of this hour of day.
-- A pick that fails to load (resolving fails, or the player ends it in an error before it plays)
-  joins the failed set and raises `load_failed`.
+  with focus (kpm >= 60 or smile >= 0.04); never anything skipped or disliked, nothing by a blocked
+  artist, alone or with others (`agentdj block`, the MCP `block` tool; the importer brings the
+  prototype's `blocked_artists.json`), not played in the last 6 h, preferably first played within
+  3 h of this hour of day.
+- A pick that fails to load (resolving fails, or the player ends this load of it in an error before
+  it plays, even when the same URL played before) joins the failed set and raises `load_failed`.
 - A load is planned against the agent's pick at that moment; if the agent queues something else
   while the URL resolves, the result is dropped and the next tick plans again. The entry's
   metadata is stored before the player can start it.
@@ -259,7 +266,9 @@ play changes. Thresholds come from `[wakes]`.
 
 ## Plays
 
-A play ends as soon as the player leaves it: another entry becomes current, or the player goes
+A play opens for the entry the player is on, named by the player or, while it shows no title yet,
+by the metadata stored when the daemon loaded that entry. A play ends as soon as the player leaves
+it: another entry becomes current, or the player goes
 idle. Its end reason and summary are recorded then, so idle buckets and feedback do not attach to
 it; the next track wake shows it as "prev". A play that has not ended stays open in `plays` only
 when the daemon stopped during it. When the daemon starts and the player is still on that track,
@@ -274,8 +283,9 @@ The daemon refines a reported skip with its own commands: `user_skip`, `dislike_
 `agent_skip`; a skip it did not issue is `skipped_via_player_controls`. A command only claims the
 play the player is on at that moment: like, dislike, say, skip and `now` first read the player and
 bring the plays up to date (an entry that started since the last tick becomes the current play),
-so feedback and the skip land on the same, current track. When the player cannot be read, like,
-dislike, skip and `now` are refused and `say` is kept without a track. With nothing playing, like
+so feedback and the skip land on the same, current track. When the player cannot be read, or is on
+an entry it has not named that the daemon did not load, like, dislike, skip and `now` are refused
+and `say` is kept without a track. Only when the player has stopped do like
 and dislike go to the play that ended last (its frozen summary takes the feedback). A command the
 tick has not started within 10 s is cancelled, never applied later. A reported natural end or
 error wins over a command. When no
@@ -299,7 +309,8 @@ Every wake is a row in `wakes`; its id is the cursor.
    workers other tools use. It returns the wakes since its cursor, or "nothing yet", so client
    tool deadlines never hit. A call cancelled by the client
    (`notifications/cancelled`) gets no reply and leaves its wakes for the next call: the cursor
-   moves only once the reply with the wakes is written. The push
+   moves only once the reply with the wakes is written. When stdin closes, outstanding waits
+   return "nothing yet" within a slice and the server exits. The push
    stream and the wait tool keep separate in-memory cursors that start at the newest wake when the
    server starts.
 
@@ -308,7 +319,9 @@ the newest wake, so history is not replayed). The daemon returns wakes without m
 the CLI acknowledges (`ack`) once it has printed them, and cursors only move forward.
 
 The API socket is replaced at start only when it is a unix socket nobody listens on; any other
-file at that path is left alone and the daemon refuses to start.
+file at that path is left alone and the daemon refuses to start. The daemon claims the socket
+before it starts any sensor or the player, so a second daemon stops there; a start that fails
+halfway stops what it had started.
 
 The MCP server is a small JSON-RPC 2.0 stdio implementation (initialize, ping, tools, resources)
 rather than the `mcp` SDK: it must send unsolicited custom notifications and an experimental

@@ -1,6 +1,7 @@
 """Exec sensors: executables speaking JSON lines, in stream and poll mode, against a real store."""
 
 import itertools
+import json
 import sys
 import textwrap
 import time
@@ -10,7 +11,7 @@ import pytest
 
 from agentdj.daemon import sensor_from_config
 from agentdj.plugins import Bus, SensorContext, TypingTap
-from agentdj.sensors.exec import ExecSensor
+from agentdj.sensors.exec import MAP_KEYS_MAX, ExecSensor
 from agentdj.store import Store
 from tests.conftest import until
 
@@ -220,3 +221,14 @@ def test_daemon_runs_exec_sensors_from_config(make_daemon, tmp_path):
     until(lambda: s.readings.get("temp"))
     d.bucket(time.time())
     assert d.store.last_bucket()["data"] == {"temp": 19.5}
+
+
+def test_map_readings_average_per_key_with_a_bounded_number_of_keys():
+    s = ExecSensor("m", {"command": "true"})
+    s.fields = {"m": ("map", "raw")}
+    s._line(json.dumps({"fields": {"m": {"a": 1, "b": 2}}}).encode())
+    s._line(json.dumps({"fields": {"m": {"a": 3}}}).encode())
+    s._line(json.dumps({"fields": {"m": {f"k{i}": 1 for i in range(1000)}}}).encode())
+    out = s.take()["m"]
+    assert out["a"] == round(4 / 3, 4) and out["b"] == round(2 / 3, 4)
+    assert len(out) == MAP_KEYS_MAX and s.take() == {}

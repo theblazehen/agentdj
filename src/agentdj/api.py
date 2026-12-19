@@ -73,7 +73,8 @@ class ApiServer:
         self.thread.start()
 
     def stop(self) -> None:
-        self.srv.shutdown()
+        if self.thread.ident is not None:  # shutdown() waits for serve_forever, which never ran otherwise
+            self.srv.shutdown()
         self.srv.server_close()
         with contextlib.suppress(FileNotFoundError):
             os.unlink(self.path)

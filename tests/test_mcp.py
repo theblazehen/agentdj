@@ -114,6 +114,7 @@ def test_tools_list(session):
         "pause",
         "volume",
         "wait",
+        "block",
     }
 
 
@@ -279,3 +280,18 @@ def test_skip_reports_when_nothing_was_skipped(session):
     s.tool("queue", query="voodoo prodigy")  # the agent's pick is what plays already
     assert s.tool("skip")["text"] == "not skipped: Voodoo People — The Prodigy is already playing"
     assert d.cur["key"] == "Voodoo People — The Prodigy"
+
+
+def test_closing_stdin_ends_an_outstanding_wait_within_a_slice(session):
+    d, s = session()
+    s.start()
+    until(lambda: d.store.q("SELECT 1 FROM wakes WHERE kind = 'stopped'"))
+    s.server.wait_cursor = d.store.last_wake_id()
+    s.rid += 1
+    rid = s.rid
+    s.send({"jsonrpc": "2.0", "id": rid, "method": "tools/call", "params": {"name": "wait", "arguments": {}}})
+    until(lambda: s.server.waits)
+    s.close()
+    reply = s.next(lambda m: m.get("id") == rid, timeout=mcp_server.WAIT_SLICE_S + 3)
+    assert "shutting down" in reply["result"]["content"][0]["text"]
+    until(lambda: not s.server.waits[0].is_alive())

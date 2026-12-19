@@ -53,6 +53,7 @@ MAX_LINE = 65536  # longer stdout lines are dropped
 TEXT_MAX = 200  # characters in a text field
 WAKE_TEXT_MAX = 500
 READINGS_MAX = 1000  # readings kept per field per bucket
+MAP_KEYS_MAX = 256  # distinct keys of one map field kept per bucket
 HEALTHY_S = 60.0  # a stream process that ran this long restarts with the initial backoff again
 
 
@@ -100,13 +101,41 @@ def valid(kind: str, v: Any) -> bool:
 
 
 def fold(kind: str, values: list[Any]) -> Any:
-    """A bucket's readings of one field: numbers and maps averaged, the last text."""
+    """A bucket's readings of a number or text field: numbers averaged, the last text."""
     if kind == "number":
         return round(statistics.fmean(values), 4)
-    if kind == "text":
-        return values[-1]
-    keys = {k for v in values for k in v}
-    return {k: round(sum(v.get(k, 0) for v in values) / len(values), 4) for k in sorted(keys)}
+    return values[-1]
+
+
+class MapSum:
+    """A bucket's readings of one map field, summed per key as they arrive (a key missing from a
+    reading counts as 0), so folding them costs one pass over the keys. At most MAP_KEYS_MAX
+    distinct keys are kept; keys first seen after that are dropped."""
+
+    __slots__ = ("n", "sums")
+
+    def __init__(self) -> None:
+        self.n = 0
+        self.sums: dict[str, float] = {}
+
+    def __len__(self) -> int:
+        return self.n
+
+    def add(self, v: Mapping[str, float]) -> bool:
+        """Add one reading; False when some of its keys were dropped."""
+        self.n += 1
+        kept = True
+        for k, x in v.items():
+            if k in self.sums:
+                self.sums[k] += x
+            elif len(self.sums) < MAP_KEYS_MAX:
+                self.sums[k] = x
+            else:
+                kept = False
+        return kept
+
+    def mean(self) -> dict[str, float]:
+        return {k: round(s / self.n, 4) for k, s in sorted(self.sums.items())}
 
 
 class ExecSensor:
@@ -135,7 +164,7 @@ class ExecSensor:
         self.ctx: SensorContext | None = None
         self.proc: subprocess.Popen | None = None
         self.thread: threading.Thread | None = None
-        self.readings: dict[str, list[Any]] = {}
+        self.readings: dict[str, list[Any] | MapSum] = {}  # this bucket's, per field (MapSum for maps)
         self.candidates: list[Candidate] = []
         self.starts = 0
         self._warned: set[str] = set()
@@ -174,7 +203,11 @@ class ExecSensor:
         with self.lock:
             readings, self.readings = self.readings, {}
             fields = dict(self.fields)
-        return {f: fold(fields[f][0], vs) for f, vs in readings.items() if f in fields and vs}
+        return {
+            f: vs.mean() if isinstance(vs, MapSum) else fold(fields[f][0], vs)
+            for f, vs in readings.items()
+            if f in fields and vs
+        }
 
     def poll(self, now: float) -> Poll:
         with self.lock:
@@ -293,6 +326,10 @@ class ExecSensor:
         except ValueError as e:  # e.g. a field another sensor owns
             raise HelloError(str(e)) from None
         with self.lock:
+            old = self.fields  # readings of a field whose type changed cannot be folded under the new one
+            self.readings = {
+                f: vs for f, vs in self.readings.items() if f in fields and old.get(f, ("",))[0] == fields[f][0]
+            }
             self.fields = fields
 
     def _line(self, line: bytes) -> None:
@@ -314,8 +351,12 @@ class ExecSensor:
                         self._warn(f"rejecting field {f!r}: not declared in the hello")
                     elif not valid(spec[0], v):
                         self._warn(f"rejecting a value of {f!r}: not a {spec[0]}")
+                    elif spec[0] == "map":
+                        acc = self.readings.setdefault(f, MapSum())
+                        if len(acc) < READINGS_MAX and not acc.add(v):  # type: ignore[union-attr]
+                            self._warn(f"dropping keys of {f!r} beyond {MAP_KEYS_MAX} distinct ones per bucket")
                     elif len(vs := self.readings.setdefault(f, [])) < READINGS_MAX:
-                        vs.append(v)
+                        vs.append(v)  # type: ignore[union-attr]
         if "wake" in msg:
             self._wake(msg["wake"])
 

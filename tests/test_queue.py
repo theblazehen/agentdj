@@ -152,3 +152,14 @@ def test_artist_guard():
 def test_video_id_detection():
     assert is_video_id("dQw4w9WgXcQ") and is_video_id("a-b_c-d_e-f")
     assert not is_video_id("voodoo people") and not is_video_id("dQw4w9WgXcQx")
+
+
+def test_fallback_never_picks_a_blocked_artist_alone_or_with_others():
+    day = 86400
+    plays = [
+        _play("solo", NOW - 2 * day, feedback=["like"], artist="The Glitch Mob"),
+        _play("collab", NOW - 2 * day, feedback=["like"], artist="Aja Volkman, the glitch mob"),
+        _play("other", NOW - 2 * day, feedback=["like"], artist="Massive Attack"),
+    ]
+    picked = {fallback(plays, NOW, rng=random.Random(i), blocked={"the glitch mob"}).video_id for i in range(30)}
+    assert picked == {"other"}

@@ -68,6 +68,12 @@ def track_key(title: str, artist: str) -> str:
     return f"{title} — {artist}"
 
 
+def artist_keys(artist: str) -> set[str]:
+    """The artists of a comma-joined artist string as blocked artists are compared: each name
+    stripped and case-folded."""
+    return {k for a in artist.split(",") if (k := a.strip().casefold())}
+
+
 # ---------------------------------------------------------------- sensors
 
 

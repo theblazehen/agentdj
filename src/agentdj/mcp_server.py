@@ -23,7 +23,7 @@ from typing import IO, Any
 
 from agentdj import __version__
 from agentdj.api import ApiError, Client
-from agentdj.cli import fmt_history, fmt_hit, fmt_queue, fmt_similar, fmt_skip, fmt_status, fmt_wakes
+from agentdj.cli import fmt_block, fmt_history, fmt_hit, fmt_queue, fmt_similar, fmt_skip, fmt_status, fmt_wakes
 
 PROTOCOL_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
 WAIT_MAX_S = 290.0
@@ -112,6 +112,12 @@ TOOLS: list[dict[str, Any]] = [
         "description": "Block until the next wake(s) and return them; returns 'nothing yet' after at "
         "most ~5 minutes so tool deadlines never hit. Call it again in a loop.",
         "inputSchema": _obj({"timeout_s": {"type": "number", "description": "at most 290"}}),
+    },
+    {
+        "name": "block",
+        "description": "Never auto-pick an artist's tracks as fallbacks (alone or with others), or unblock with "
+        "`remove`. Without `artist`, lists the blocked artists.",
+        "inputSchema": _obj({"artist": STR, "remove": BOOL}),
     },
 ]
 
@@ -213,8 +219,8 @@ class McpServer:
             elif msg["method"] == "notifications/initialized" and not self.started:
                 self.started = True
                 threading.Thread(target=self._push, name="mcp-push", daemon=True).start()
-        self.stopping.set()
-        self.pool.shutdown(wait=True)  # stdin closed: answer what was asked, then exit
+        self.stopping.set()  # stdin closed: answer what was asked (waits end within a slice), then exit
+        self.pool.shutdown(wait=True)
         for t in self.waits:
             t.join()
 
@@ -327,6 +333,7 @@ class McpServer:
             "pause": lambda a: (self.call("pause"), "pause toggled")[1],
             "volume": lambda a: (self.call("volume", delta=int(a["delta"])), f"volume {int(a['delta']):+d}")[1],
             "wait": lambda a: self._wait(a, call),
+            "block": lambda a: fmt_block(self.call("block", artist=a.get("artist", ""), remove=bool(a.get("remove")))),
         }
         if name not in tools:
             raise RpcError(-32602, f"unknown tool: {name}")
@@ -356,7 +363,7 @@ class McpServer:
             return f"nothing yet (another wait call was running for {block:.0f}s); call wait again"
         handed_on = False
         try:
-            while not call.cancelled.is_set():
+            while not call.cancelled.is_set() and not self.stopping.is_set():
                 remaining = deadline - time.monotonic()
                 # the daemon answers within `left`; the socket gives it until the deadline
                 left = max(0.0, min(remaining - WAIT_GRACE_S, WAIT_SLICE_S))
@@ -373,7 +380,7 @@ class McpServer:
                     self.wait_cursor = res["cursor"]
                 if time.monotonic() >= deadline - WAIT_GRACE_S:
                     return f"nothing yet (no wake within {time.monotonic() - call.received:.0f}s); call wait again"
-            return "cancelled"
+            return "cancelled" if call.cancelled.is_set() else "nothing yet (the server is shutting down)"
         finally:
             if not handed_on:
                 self.wait_lock.release()
