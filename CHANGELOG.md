@@ -24,4 +24,5 @@ First release.
   vocal share.
 - CLI and an MCP server (stdio) with a `wait` tool, wake notifications and Claude Code channel
   events.
+- Example rofi menu (`examples/dj-menu`) for feedback, skip and pause from a hotkey.
 - Import of history from the `dj` prototype.

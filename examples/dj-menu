@@ -1,0 +1,24 @@
+#!/bin/sh
+# A rofi menu for agentdj: pick an action, or type anything else to send it to the agent as a
+# comment. Bind it to a key in your window manager.
+
+# Window managers often start without the directory `uv tool install` puts agentdj in.
+PATH="$HOME/.local/bin:$PATH"
+
+# "playing: Title — Artist 0:07/4:22 ..." becomes "Title — Artist", escaped because rofi reads
+# -mesg as Pango markup.
+now=$(agentdj status 2>/dev/null | sed -nE '1{s/^(playing|paused): //;s/ [0-9?]+:[0-9?]+\/.*$//;s/&/\&amp;/g;s/</\&lt;/g;p;}')
+[ -n "$now" ] || now="agentdj not running"
+
+choice=$(printf '%s\n' 'like' 'dislike' 'dislike + skip' 'skip' 'pause / play' |
+    rofi -dmenu -i -p dj -mesg "$now   ·   or just type a comment") || exit 0
+
+case "$choice" in
+    like) agentdj like ;;
+    dislike) agentdj dislike ;;
+    "dislike + skip") agentdj dislike --skip ;;
+    skip) agentdj skip ;;
+    "pause / play") agentdj pause ;;
+    "") ;;
+    *) agentdj say "$choice" ;;
+esac

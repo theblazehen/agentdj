@@ -148,6 +148,16 @@ agentdj lanes | reward -n 15 | ntest probe-a 'probe-b*' --metric kpm
 agentdj wait --timeout 3500             # block until the next wakes
 ```
 
+### Menu on a hotkey
+
+[examples/dj-menu](examples/dj-menu) is a [rofi](https://github.com/davatorium/rofi) menu with like,
+dislike, skip and pause; anything else you type goes to the agent as a comment. Copy it to
+`~/.local/bin` and bind it to a key, e.g. in `hyprland.conf`:
+
+```ini
+bind = SUPER, bracketright, exec, ~/.local/bin/dj-menu
+```
+
 ## Connect an agent
 
 The MCP server runs on stdio and talks to the daemon over its socket:
