@@ -25,4 +25,15 @@ First release.
 - CLI and an MCP server (stdio) with a `wait` tool, wake notifications and Claude Code channel
   events.
 - Example rofi menu (`examples/dj-menu`) for feedback, skip and pause from a hotkey.
+- Learner `at_desk` detection now counts keyboard/mouse activity alongside webcam face coverage, so
+  high-focus typing plays are no longer dropped as away when the camera misses the listener's face.
+- Essentia analyzer now saves the mean-pooled, unit-normalised 1280-d Discogs-EffNet audio
+  embedding (`effnet_b64`) alongside scalar features at no extra inference cost.
+- Smarter fallback selection: enforces daily per-artist caps, prefers texture-clean tracks
+  (`max_hf` / `max_flat`), and down-weights tracks played repeatedly over the last 7 days.
+- Anti-collapse candidate slate (`agentdj slate`, MCP `slate`, optional `[wakes] include_slate`)
+  combining liked-track audio neighbours, normalized history deep cuts, under-sampled lane probes
+  and RNG pacing.
+- Explicit multi-song request queue (`agentdj queue --after` and `agentdj requests [--clear]`, also
+  over MCP) that drains into the next-track slot in order.
 - Import of history from the `dj` prototype.

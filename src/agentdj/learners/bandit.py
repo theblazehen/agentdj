@@ -29,6 +29,8 @@ EARLY_FRAC = 0.25
 Z_CLIP = 3.0
 AWAY_FACE = 0.3  # below: the listener was away, behaviour says nothing
 DESK_FACE = 0.5  # at or above: at the desk, behaviour terms count
+DESK_KPM = 5.0  # typing at or above this counts as at-desk even when the camera angle misses the face
+DESK_CPM = 3.0  # clicks/min at or above this also counts as at-desk
 BEHAVIOUR_MIN_S = 60  # shorter plays give noisy per-track behaviour numbers
 BASELINE_N = 20  # rolling baseline over this many previous at-desk tracks
 BASELINE_MIN = 5
@@ -146,6 +148,16 @@ PARENT = {
 }
 
 
+def active_input(track: Mapping[str, Any]) -> bool:
+    """Keyboard or mouse activity high enough to prove the listener is at the desk."""
+    return (track.get("kpm") or 0) >= DESK_KPM or (track.get("cpm") or 0) >= DESK_CPM
+
+
+def at_desk(track: Mapping[str, Any]) -> bool:
+    """At the desk by camera coverage or by active keyboard/mouse input."""
+    return (track.get("face") or 0) >= DESK_FACE or active_input(track)
+
+
 def baselines(tracks: list[dict], kpm_valid_after: float = 0.0) -> list[dict]:
     """Per track, {metric: (mean, sd)} over the previous BASELINE_N at-desk tracks (metrics with
     fewer than BASELINE_MIN observations are left out)."""
@@ -159,11 +171,12 @@ def baselines(tracks: list[dict], kpm_valid_after: float = 0.0) -> list[dict]:
                 m = sum(xs) / len(xs)
                 b[k] = (m, math.sqrt(sum((x - m) ** 2 for x in xs) / (len(xs) - 1)))
         out.append(b)
-        if (t.get("face") or 0) >= DESK_FACE and (t.get("heard") or 0) >= BEHAVIOUR_MIN_S:
-            for k in ("frown", "smile"):
-                if t.get(k) is not None:
-                    hist[k].append(t[k])
-            if t.get("kpm") is not None and t["start"] >= kpm_valid_after:
+        if (t.get("heard") or 0) >= BEHAVIOUR_MIN_S:
+            if (t.get("face") or 0) >= DESK_FACE:
+                for k in ("frown", "smile"):
+                    if t.get(k) is not None:
+                        hist[k].append(t[k])
+            if at_desk(t) and t.get("kpm") is not None and t["start"] >= kpm_valid_after:
                 hist["kpm"].append(t["kpm"])
     return out
 
@@ -211,15 +224,21 @@ def reward(track: Mapping[str, Any], baseline: Mapping | None = None, kpm_valid_
     elif ended == "natural" and frac >= 0.5:
         r += W["natural"]
     face = track.get("face") or 0
-    if face < AWAY_FACE and not explicit and ended not in SKIPS:
+    desk = at_desk(track)
+    if face < AWAY_FACE and not active_input(track) and not explicit and ended not in SKIPS:
         return None
-    if face >= DESK_FACE and heard >= BEHAVIOUR_MIN_S and baseline:
-        for k, w in (("kpm", W["kpm_z"]), ("frown", W["frown_z"]), ("smile", W["smile_z"])):
-            if k not in baseline or track.get(k) is None or (k == "kpm" and track["start"] < kpm_valid_after):
-                continue
-            m, sd = baseline[k]
+    if heard >= BEHAVIOUR_MIN_S and baseline:
+        if desk and "kpm" in baseline and track.get("kpm") is not None and track["start"] >= kpm_valid_after:
+            m, sd = baseline["kpm"]
             if sd > 0:
-                r += w * max(-Z_CLIP, min(Z_CLIP, (track[k] - m) / sd))
+                r += W["kpm_z"] * max(-Z_CLIP, min(Z_CLIP, (track["kpm"] - m) / sd))
+        if face >= DESK_FACE:
+            for k, w in (("frown", W["frown_z"]), ("smile", W["smile_z"])):
+                if k not in baseline or track.get(k) is None:
+                    continue
+                m, sd = baseline[k]
+                if sd > 0:
+                    r += w * max(-Z_CLIP, min(Z_CLIP, (track[k] - m) / sd))
     return round(r, 3)
 
 
@@ -292,7 +311,7 @@ def posteriors(rows: list[tuple[dict, float | None, str | None]], context: tuple
         if r is None or ln is None:
             continue
         w = 0.5 ** ((now - t["start"]) / 3600 / HALF_LIFE_H)
-        ctx = (daypart(t["start"]), (t.get("face") or 0) >= DESK_FACE)
+        ctx = (daypart(t["start"]), at_desk(t))
         obs.append((ln, ctx, r, w))
     wsum = sum(o[3] for o in obs)
     mu0 = sum(o[2] * o[3] for o in obs) / wsum if wsum else 0.0

@@ -115,6 +115,8 @@ def test_tools_list(session):
         "volume",
         "wait",
         "block",
+        "slate",
+        "requests",
     }
 
 
@@ -129,6 +131,11 @@ def test_queue_tool_and_artist_guard(session):
     r = s.tool("search", query="voodoo")
     assert "Voodoo Child — Jimi Hendrix" in r["text"]
     assert s.tool("queue", query="zzz")["error"]  # no hits: an error result, not a protocol error
+    r_after = s.tool("queue", query="teardrop massive", after=True)
+    assert "queued after (#1): Teardrop — Massive Attack" in r_after["text"]
+    assert "1. Teardrop — Massive Attack" in s.tool("requests")["text"]
+    assert "cleared 1" in s.tool("requests", clear=True)["text"]
+    assert "pacing:" in s.tool("slate")["text"]
 
 
 def test_wakes_are_pushed_and_waitable(session):

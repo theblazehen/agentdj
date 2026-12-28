@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import Any
 
 from agentdj import config as cfgmod
+from agentdj import slate as slatemod
 from agentdj import summary as summ
 from agentdj.analyzers.essentia import fmt_features
 from agentdj.api import ApiServer
@@ -158,6 +159,7 @@ class Daemon:
         self.loop_thread: threading.Thread | None = None
         self.api: ApiServer | None = None
         self.started: list[Sensor] = []  # sensors start() has started, for stop()
+        self._history_cache: tuple[str, float, list[dict[str, Any]]] | None = None
 
     # ------------------------------------------------------------ construction
 
@@ -573,6 +575,8 @@ class Daemon:
         # every later track. A pick queued meanwhile stays.
         if q and self._is_current(q["videoId"]):
             self.store.clear_pick(q)
+            if nxt_req := self.store.pop_request():
+                self.store.set_pick(nxt_req)
         if resumed:
             self.log(f"resumed: {key}")
             return NewPlay(resumed=True)
@@ -582,6 +586,9 @@ class Daemon:
         )
         if prev:
             text += f" || prev: {summ.fmt_summary(prev, self._describe)}"
+        if self.cfg["wakes"].get("include_slate") and not self.store.pick():
+            with contextlib.suppress(Exception):
+                text += " || " + slatemod.fmt_slate_compact(self._build_slate(now=now))
         extra = "".join(f" || {ctx}" for ctx in self.contexts.values())
         return NewPlay(resumed=False, text=text, extra=extra)
 
@@ -625,6 +632,10 @@ class Daemon:
                 fc["avoid_recent_h"],
                 fc["hour_window"],
                 blocked=self.store.blocked(),
+                max_artist_per_day=fc.get("max_artist_per_day", 2),
+                features=self.store.all_features(),
+                max_hf=fc.get("max_hf"),
+                max_flat=fc.get("max_flat"),
             )
             if fb:
                 self._start_load(fb, pick_d)
@@ -869,6 +880,8 @@ class Daemon:
             "notes": self.api_notes,
             "import": self.api_import,
             "block": self.api_block,
+            "slate": self.api_slate,
+            "requests": self.api_requests,
         }
 
     def _played_at(self) -> dict[str, str]:
@@ -906,8 +919,9 @@ class Daemon:
     def api_search(self, query: str, limit: int = 5) -> dict:
         return {"hits": self._hits(self.catalog.search(query, limit))}
 
-    def api_queue(self, query: str, pick: int = 0, tag: str = "", why: str = "") -> dict:
-        """Make a song the next track: an 11-character videoId is looked up and queued as is; a
+    def api_queue(self, query: str, pick: int = 0, tag: str = "", why: str = "", after: bool = False) -> dict:
+        """Make a song the next track (or append to the explicit request FIFO when `after` is true
+        and a pick is already queued): an 11-character videoId is looked up and queued as is; a
         search query queues hit `pick`, only when the query names one of its artists."""
         t, hits, _, by_id = self._find(query, pick)
         if not by_id and not artist_ok(query, t):
@@ -920,9 +934,22 @@ class Daemon:
         p = Pick.from_track(t, tag, why)
         with self.lock:  # with the failed set, so a load of the previous pick failing now cannot mark this one
             self.failed.pop(p.video_id, None)
-            queued = self.store.set_pick(p.as_dict())
-        self.store.add_event(time.time(), "queue", queued)
-        return {"queued": queued, "hits": hits}
+            if after and self.store.pick() is not None:
+                queued = self.store.push_request(p.as_dict())
+                reqs = self.store.requests()
+                queued_after = True
+            else:
+                queued = self.store.set_pick(p.as_dict())
+                reqs = self.store.requests()
+                queued_after = False
+        self.store.add_event(time.time(), "request" if queued_after else "queue", queued)
+        return {"queued": queued, "hits": hits, "after": queued_after, "requests": reqs}
+
+    def api_requests(self, clear: bool = False) -> dict:
+        if clear:
+            removed = self.store.clear_requests()
+            return {"requests": [], "cleared": removed}
+        return {"requests": self.store.requests(), "cleared": 0}
 
     def api_similar(self, query: str, pick: int = 0) -> dict:
         t, hits, i, _ = self._find(query, pick)
@@ -994,6 +1021,7 @@ class Daemon:
             "player_ok": self.player_ok,
             "upcoming": [loaded.get(u, {}).get("key", "?") for u in st.ahead] if st else [],
             "pick": self.store.pick(),
+            "requests": self.store.requests(),
             "play": cur and {k: v for k, v in cur.items() if k != "url"},
             "last_key": self.last_key,
             "camera_ok": self.live.get("camera_ok"),
@@ -1010,13 +1038,64 @@ class Daemon:
             raise ValueError("no learner configured")
         return self.learner
 
+    def _at_desk_now(self, now: float) -> bool:
+        last_input = self.live.get("last_input")
+        recent_input = last_input is not None and now - float(last_input) <= 120.0
+        return bool((self.live.get("camera_ok") and self.live.get("present")) or recent_input)
+
+    def _history_cuts(self) -> list[dict[str, Any]]:
+        sc = self.cfg.get("slate", {})
+        path = str(sc.get("history") or "").strip()
+        if not path:
+            return []
+        p = Path(path).expanduser()
+        if not p.is_file():
+            return []
+        mtime = p.stat().st_mtime
+        if self._history_cache and self._history_cache[0] == str(p) and self._history_cache[1] == mtime:
+            return self._history_cache[2]
+        cuts = slatemod.load_history_cuts(p, min_plays=int(sc.get("min_plays", 4)))
+        self._history_cache = (str(p), mtime, cuts)
+        return cuts
+
+    def _build_slate(self, n: int | None = None, strict_texture: bool = True, now: float | None = None) -> dict:
+        from agentdj.learners.bandit import BanditLearner, daypart
+
+        now = time.time() if now is None else now
+        sc = self.cfg.get("slate", {})
+        exclude = {self.cur["video_id"]} if self.cur and self.cur.get("video_id") else set()
+        if p := self.store.pick():
+            exclude.add(p["videoId"])
+        for req in self.store.requests():
+            exclude.add(req["videoId"])
+        bandit = self.learner if isinstance(self.learner, BanditLearner) else None
+        return slatemod.build_slate(
+            self.store.plays(),
+            self.store.all_features(),
+            self.store.all_tracks(),
+            now=now,
+            blocked=self.store.blocked(),
+            exclude=exclude,
+            history_cuts=self._history_cuts(),
+            learner=bandit,
+            context=(daypart(now), self._at_desk_now(now)),
+            n=int(n if n is not None else sc.get("n", 6)),
+            avoid_recent_h=float(self.cfg["queue"]["played_marker_h"]),
+            max_artist_per_day=int(sc.get("max_artist_per_day", 2)),
+            max_hf=sc.get("max_hf") if strict_texture else None,
+            max_flat=sc.get("max_flat") if strict_texture else None,
+        )
+
+    def api_slate(self, n: int | None = None, raw: bool = False) -> dict:
+        return self._build_slate(n=n, strict_texture=not raw)
+
     def api_lanes(self) -> dict:
         from agentdj.learners.bandit import daypart
 
         now = time.time()
-        # as the learner files past plays: at the desk only when a working camera sees a face
-        desk = bool(self.live.get("camera_ok") and self.live.get("present"))
-        return self._learner().lanes(self.store.plays(), self.store.all_features(), (daypart(now), desk), now)
+        return self._learner().lanes(
+            self.store.plays(), self.store.all_features(), (daypart(now), self._at_desk_now(now)), now
+        )
 
     def api_reward(self, n: int = 15) -> dict:
         rows = self._learner().scored(self.store.plays(), self.store.all_features())[-n:]

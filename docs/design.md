@@ -250,10 +250,19 @@ play changes. Thresholds come from `[wakes]`.
   that fails, its videoId joins the failed set and the entry counts as nothing ahead; with nothing
   ahead, a fallback is loaded. A tick plans only when no load finished since it read the player
   (it would plan against a playlist that has changed).
-- Fallback pool: plays liked, called a banger, or heard through (>= 85 %, natural end, face >= 0.5)
-  with focus (kpm >= 60 or smile >= 0.04); never anything skipped or disliked, nothing by a blocked
-  artist, alone or with others (`agentdj block`, the MCP `block` tool), not played in the last 6 h,
-  preferably first played within 3 h of this hour of day.
+- Fallback pool: plays liked, called a banger, or heard through (>= 85 %, natural end, at desk via
+  face >= 0.5 or kpm >= 30) with focus (kpm >= 60 or smile >= 0.04); never anything skipped or
+  disliked, nothing by a blocked artist or an artist already at `max_artist_per_day` in the last
+  24 h, not played in the last 6 h, preferring texture-clean tracks (`max_hf`, `max_flat`) and this
+  time of day, weighted inversely by 7-day play count.
+- Explicit multi-song requests (`queue --after`, `requests`): stored in `queue` under `slot =
+  'requests'` as a FIFO; when `next` starts playing and is consumed, the head of `requests` is
+  promoted into `next` automatically so multi-track user requests play in order without altering
+  the agent's one-track-ahead model.
+- Anti-collapse candidate slate (`agentdj slate`, MCP `slate`, optional `[wakes] include_slate`):
+  assembles liked-track audio neighbours (1280-d Discogs-EffNet `effnet_b64` cosine similarity,
+  falling back to standardized scalar features), normalized unplayed/dormant history deep cuts,
+  under-sampled lane probes, daily-capped artists and a true-RNG pacing hint.
 - A pick that fails to load (resolving fails, or the player ends this load of it in an error before
   it plays, even when the same URL played before) joins the failed set and raises `load_failed`.
 - A load is planned against the agent's pick at that moment; if the agent queues something else

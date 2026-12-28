@@ -486,6 +486,10 @@ class Store:
         rows = self.q("SELECT video_id, data FROM features WHERE error IS NULL AND data IS NOT NULL")
         return {r["video_id"]: {"videoId": r["video_id"], **json.loads(r["data"])} for r in rows}
 
+    def all_tracks(self) -> dict[str, dict]:
+        rows = self.q("SELECT video_id, title, artist, length FROM tracks")
+        return {r["video_id"]: dict(r) for r in rows}
+
     # -- typing (derived only)
 
     def add_typed(self, row: Mapping[str, Any]) -> int:
@@ -579,6 +583,39 @@ class Store:
     def pick(self) -> dict | None:
         rows = self.q("SELECT data FROM queue WHERE slot = 'next'")
         return json.loads(rows[0]["data"]) if rows else None
+
+    # -- explicit multi-song request FIFO (drains into `next` as each track starts)
+
+    def requests(self) -> list[dict]:
+        rows = self.q("SELECT data FROM queue WHERE slot = 'requests'")
+        return json.loads(rows[0]["data"]) if rows else []
+
+    def push_request(self, data: Mapping[str, Any]) -> dict:
+        with self.lock:
+            self.last_rev += 1
+            stored = {**data, "rev": self.last_rev}
+            items = self.requests()
+            items.append(stored)
+            self.x("INSERT OR REPLACE INTO queue VALUES ('requests', ?, ?)", (json.dumps(items), time.time()))
+            return stored
+
+    def pop_request(self) -> dict | None:
+        with self.lock:
+            items = self.requests()
+            if not items:
+                return None
+            head, rest = items[0], items[1:]
+            if rest:
+                self.x("INSERT OR REPLACE INTO queue VALUES ('requests', ?, ?)", (json.dumps(rest), time.time()))
+            else:
+                self.x("DELETE FROM queue WHERE slot = 'requests'")
+            return head
+
+    def clear_requests(self) -> int:
+        with self.lock:
+            items = self.requests()
+            self.x("DELETE FROM queue WHERE slot = 'requests'")
+            return len(items)
 
     # -- blocked artists: never a fallback pick
 

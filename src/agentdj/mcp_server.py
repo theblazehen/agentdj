@@ -23,7 +23,18 @@ from typing import IO, Any
 
 from agentdj import __version__
 from agentdj.api import ApiError, Client
-from agentdj.cli import fmt_block, fmt_history, fmt_hit, fmt_queue, fmt_similar, fmt_skip, fmt_status, fmt_wakes
+from agentdj.cli import (
+    fmt_block,
+    fmt_history,
+    fmt_hit,
+    fmt_queue,
+    fmt_requests,
+    fmt_similar,
+    fmt_skip,
+    fmt_slate,
+    fmt_status,
+    fmt_wakes,
+)
 
 PROTOCOL_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
 WAIT_MAX_S = 290.0
@@ -60,13 +71,14 @@ TOOLS: list[dict[str, Any]] = [
         "name": "queue",
         "description": "Make a song the next track. `query` is a search naming the artist (a hit whose "
         "artist is not in the query is refused) or an 11-character YouTube videoId (queued without search). Replaces "
-        "the previous pick.",
+        "the previous pick unless `after` is true (which appends to the multi-song request FIFO).",
         "inputSchema": _obj(
             {
                 "query": STR,
                 "pick": {**INT, "description": "which search hit (default 0)"},
                 "tag": {**STR, "description": "experiment condition label"},
                 "why": {**STR, "description": "why this song"},
+                "after": {**BOOL, "description": "append behind the current pick instead of replacing it"},
             },
             ("query",),
         ),
@@ -118,6 +130,22 @@ TOOLS: list[dict[str, Any]] = [
         "description": "Never auto-pick an artist's tracks as fallbacks (alone or with others), or unblock with "
         "`remove`. Without `artist`, lists the blocked artists.",
         "inputSchema": _obj({"artist": STR, "remove": BOOL}),
+    },
+    {
+        "name": "slate",
+        "description": "Anti-collapse candidate slate: audio neighbours of liked tracks, unplayed history deep cuts, "
+        "under-sampled lane probes, daily-capped artists and an RNG pacing hint.",
+        "inputSchema": _obj(
+            {
+                "n": {**INT, "description": "number of candidates (default 6)"},
+                "raw": {**BOOL, "description": "skip texture gate"},
+            }
+        ),
+    },
+    {
+        "name": "requests",
+        "description": "List or clear explicit multi-song requests queued after the next pick.",
+        "inputSchema": _obj({"clear": {**BOOL, "description": "clear all queued requests"}}),
     },
 ]
 
@@ -331,7 +359,14 @@ class McpServer:
         tools: dict[str, Callable[[dict], str]] = {
             "status": lambda a: fmt_status(self.call("status", n=a.get("n", 3))),
             "queue": lambda a: fmt_queue(
-                self.call("queue", query=a["query"], pick=a.get("pick", 0), tag=a.get("tag", ""), why=a.get("why", ""))
+                self.call(
+                    "queue",
+                    query=a["query"],
+                    pick=a.get("pick", 0),
+                    tag=a.get("tag", ""),
+                    why=a.get("why", ""),
+                    **({"after": True} if a.get("after") else {}),
+                )
             ),
             "search": lambda a: "\n".join(fmt_hit(h) for h in self.call("search", query=a["query"])["hits"]),
             "analyze": lambda a: (lambda r: fmt_hit(r["track"]) + "\n" + r["text"])(
@@ -345,6 +380,8 @@ class McpServer:
             "volume": lambda a: (self.call("volume", delta=int(a["delta"])), f"volume {int(a['delta']):+d}")[1],
             "wait": lambda a: self._wait(a, call),
             "block": lambda a: fmt_block(self.call("block", artist=a.get("artist", ""), remove=bool(a.get("remove")))),
+            "slate": lambda a: fmt_slate(self.call("slate", n=a.get("n"), raw=bool(a.get("raw")))),
+            "requests": lambda a: fmt_requests(self.call("requests", clear=bool(a.get("clear")))),
         }
         if name not in tools:
             raise RpcError(-32602, f"unknown tool: {name}")

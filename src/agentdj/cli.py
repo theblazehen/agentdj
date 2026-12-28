@@ -36,6 +36,8 @@ def fmt_status(res: dict) -> str:
         out.append(f"{p['status']}" + (f" after {after}" if after else ""))
     pick = res.get("pick")
     out.append(f"loaded next: {res.get('upcoming')} | agent's pick: {pick and pick['title'] + ' — ' + pick['artist']}")
+    if reqs := res.get("requests"):
+        out.append("queued after: " + ", ".join(f"{r['title']} — {r['artist']}" for r in reqs))
     sensed = []
     if res.get("camera_ok") is not None:
         sensed.append(f"camera_ok={res['camera_ok']} present={res.get('present')}")
@@ -61,7 +63,11 @@ def fmt_queue(res: dict) -> str:
         lines.append(res["refused"])
     else:
         q = res["queued"]
-        lines.append(f"queued next: {q['title']} — {q['artist']}")
+        if res.get("after"):
+            pos = len(res.get("requests") or [])
+            lines.append(f"queued after (#{pos}): {q['title']} — {q['artist']}")
+        else:
+            lines.append(f"queued next: {q['title']} — {q['artist']}")
     return "\n".join(lines)
 
 
@@ -71,6 +77,36 @@ def fmt_similar(res: dict) -> str:
 
 def fmt_history(res: dict) -> str:
     return "\n".join("- " + x["line"] for x in res["plays"]) or "no plays yet"
+
+
+def fmt_slate(res: dict) -> str:
+    out = [f"pacing: {res['pacing']} ({res['pacing_why']})"]
+    if res.get("recent_lanes"):
+        out.append("recent lanes: " + " -> ".join(res["recent_lanes"]))
+    if res.get("capped_artists"):
+        out.append("at daily cap: " + ", ".join(res["capped_artists"]))
+    for c in res.get("candidates", []):
+        tex = []
+        if c.get("hf") is not None:
+            tex.append(f"hf {c['hf']}")
+        if c.get("flat") is not None:
+            tex.append(f"flat {c['flat']}")
+        if c.get("lane"):
+            tex.append(c["lane"])
+        meta = f" [{', '.join(tex)}]" if tex else ""
+        out.append(f"  [{c['bucket']}] {c['title']} — {c['artist']} {c['videoId']}{meta} | {c['reason']}")
+    if not res.get("candidates"):
+        out.append("  (no eligible candidates)")
+    return "\n".join(out)
+
+
+def fmt_requests(res: dict) -> str:
+    if res.get("cleared"):
+        return f"cleared {res['cleared']} queued request(s)"
+    reqs = res.get("requests") or []
+    if not reqs:
+        return "no queued requests after next"
+    return "\n".join(f"{i + 1}. {r['title']} — {r['artist']} ({r['videoId']})" for i, r in enumerate(reqs))
 
 
 def fmt_lanes(res: dict) -> str:
@@ -148,6 +184,7 @@ def build_parser() -> argparse.ArgumentParser:
     q.add_argument("--pick", type=int, default=0, help="which search hit to queue")
     q.add_argument("--tag", default="", help="experiment condition label")
     q.add_argument("--why", default="", help="why this song, for the play log")
+    q.add_argument("--after", action="store_true", help="append behind the current pick (FIFO request queue)")
     sub.add_parser("now", help="agent: skip to the queued track")
     st = sub.add_parser("status", help="what plays, what's next, recent track summaries")
     st.add_argument("-n", type=int, default=3)
@@ -187,6 +224,11 @@ def build_parser() -> argparse.ArgumentParser:
     b = sub.add_parser("block", help="never auto-pick an artist as a fallback; without ARTIST, list blocked ones")
     b.add_argument("artist", nargs="?", default="")
     b.add_argument("--remove", action="store_true", help="unblock ARTIST")
+    sl = sub.add_parser("slate", help="anti-collapse candidate slate: liked neighbours, deep cuts, probes and pacing")
+    sl.add_argument("-n", type=int, default=6)
+    sl.add_argument("--raw", action="store_true", help="skip the focus hf/flat texture gate")
+    rq = sub.add_parser("requests", help="list or clear multi-song requests queued after the next pick")
+    rq.add_argument("--clear", action="store_true", help="clear all queued requests")
     return ap
 
 
@@ -195,7 +237,8 @@ def run(a: argparse.Namespace, c: Client) -> int:
     if cmd == "status":
         print(fmt_status(c.call("status", n=a.n)))
     elif cmd == "queue":
-        res = c.call("queue", query=a.query, pick=a.pick, tag=a.tag, why=a.why)
+        qkw = {"after": True} if a.after else {}
+        res = c.call("queue", query=a.query, pick=a.pick, tag=a.tag, why=a.why, **qkw)
         print(fmt_queue(res))
         return 1 if res.get("refused") else 0
     elif cmd == "search":
@@ -219,6 +262,10 @@ def run(a: argparse.Namespace, c: Client) -> int:
         print(json.dumps(c.call("import", timeout=3600, path=str(Path(a.dir).expanduser().resolve()))))
     elif cmd == "block":
         print(fmt_block(c.call("block", artist=a.artist, remove=a.remove)))
+    elif cmd == "slate":
+        print(fmt_slate(c.call("slate", n=a.n, raw=a.raw)))
+    elif cmd == "requests":
+        print(fmt_requests(c.call("requests", clear=a.clear)))
     elif cmd in ("skip", "now"):
         # `now` waits for the pick to load
         print(fmt_skip(c.call("skip", timeout=60, by="listener" if cmd == "skip" else "agent")))

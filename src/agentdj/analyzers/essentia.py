@@ -14,9 +14,11 @@ one JSON object and never touches the store:
 from __future__ import annotations
 
 import argparse
+import base64
 import importlib.util
 import json
 import os
+import struct
 import subprocess
 import sys
 import time
@@ -45,6 +47,33 @@ HEADS = {
 
 def r(x: Any, n: int = 2) -> float | None:
     return None if x is None else round(float(x), n)
+
+
+def encode_embedding(vec: Any) -> str | None:
+    """L2-normalise a 1D embedding vector and pack it as base64 little-endian float16."""
+    import numpy as np
+
+    v = np.asarray(vec, dtype=np.float32).reshape(-1)
+    norm = float(np.linalg.norm(v))
+    if not v.size or norm <= 1e-12:
+        return None
+    return base64.b64encode((v / norm).astype("<f2").tobytes()).decode("ascii")
+
+
+def decode_embedding(features: Mapping[str, Any] | None) -> list[float] | None:
+    """Unpack `effnet_b64` from a feature dict using stdlib only (no numpy on the daemon path)."""
+    if not features:
+        return None
+    raw_b64 = features.get("effnet_b64")
+    if not isinstance(raw_b64, str) or not raw_b64:
+        return None
+    try:
+        raw = base64.b64decode(raw_b64, validate=True)
+    except ValueError:
+        return None
+    if not raw or len(raw) % 2:
+        return None
+    return list(struct.unpack(f"<{len(raw) // 2}e", raw))
 
 
 def fmt_features(f: Mapping[str, Any] | None) -> str:
@@ -133,6 +162,8 @@ def models(audio: Any, mdir: Path) -> dict:
         graphFilename=str(mdir / "discogs-effnet-bs64-1.pb"), output="PartitionedCall:1"
     )(audio)
     out: dict = {}
+    if encoded := encode_embedding(np.asarray(emb, dtype=np.float32).mean(axis=0)):
+        out["effnet_b64"] = encoded
     for feat, (stem, cls) in HEADS.items():
         p, classes = head(stem, emb)
         p = p[:, classes.index(cls)]

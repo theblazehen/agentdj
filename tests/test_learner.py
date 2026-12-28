@@ -2,7 +2,7 @@ import random
 
 import pytest
 
-from agentdj.learners.bandit import BanditLearner, lane, reward
+from agentdj.learners.bandit import BanditLearner, daypart, lane, reward
 
 
 def t(**kw):
@@ -56,3 +56,23 @@ def test_lanes_suggests_a_known_lane():
     res = BanditLearner().lanes(plays, {"v": f}, ("morning", True), 1_800_000_000.0, rng=random.Random(0))
     by = {x["lane"]: x for x in res["lanes"]}
     assert by["driving"]["n_lane"] == 5 and res["lanes"][0]["lane"] == "driving"
+
+
+def test_active_typing_counts_as_at_desk_when_camera_misses_face():
+    base = {"kpm": (50.0, 10.0), "frown": (0.02, 0.01), "smile": (0.02, 0.01)}
+    # Low face coverage (4%) while actively typing (127 kpm): must NOT be dropped as away,
+    # must score kpm z-score (clipped at +3 sd -> +0.75), and must NOT score noisy frown/smile.
+    got = reward(t(face=0.04, kpm=127, frown=0.9, smile=0.0), base)
+    assert got == pytest.approx(0.3 + 0.75)
+    # Same low face with no keyboard/mouse input stays None (away).
+    assert reward(t(face=0.04, kpm=0, cpm=0), base) is None
+
+
+def test_baselines_and_posteriors_include_low_face_active_typing():
+    f = {"aggressive": 0.8, "relaxed": 0.1, "voice": 0.2, "electronic": 0.9, "genres": [["Electronic---Big Beat", 0.6]]}
+    plays = [t(videoId="v", face=0.05, kpm=100, frown=0.5, start=1_800_000_000.0 + i * 300) for i in range(6)]
+    res = BanditLearner().lanes(
+        plays, {"v": f}, (daypart(1_800_000_000.0), True), 1_800_002_000.0, rng=random.Random(0)
+    )
+    by = {x["lane"]: x for x in res["lanes"]}
+    assert by["driving"]["n_lane"] == 6 and by["driving"]["n"] == 6

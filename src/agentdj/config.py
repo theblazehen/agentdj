@@ -64,7 +64,21 @@ DEFAULTS: dict[str, Any] = {
     },
     "learner": {"use": "bandit", "bandit": {"kpm_valid_after": 0.0}},
     "queue": {"stale_url_h": 4.0, "played_marker_h": 16.0},
-    "fallback": {"avoid_recent_h": 6.0, "hour_window": 3},
+    "fallback": {
+        "avoid_recent_h": 6.0,
+        "hour_window": 3,
+        "max_artist_per_day": 2,
+        "max_hf": 0.035,
+        "max_flat": 0.06,
+    },
+    "slate": {
+        "history": "",  # optional path to Takeout plays.jsonl for unplayed history deep cuts
+        "min_plays": 4,
+        "n": 6,
+        "max_artist_per_day": 2,
+        "max_hf": 0.030,
+        "max_flat": 0.055,
+    },
     "wakes": {
         "early_s": 60.0,
         "early_tags": ["probe", "explore"],
@@ -72,6 +86,7 @@ DEFAULTS: dict[str, Any] = {
         "paused_s": 90.0,
         "away_s": 180.0,
         "candidate_gap_s": {},  # per sensor wake kind, overrides the sensor's own gap_s
+        "include_slate": False,  # append compact anti-collapse candidate slate to track wakes
     },
 }
 

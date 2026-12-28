@@ -913,3 +913,44 @@ def test_a_loaded_pick_queued_again_plays_under_its_new_tag_when_it_starts_befor
     row = d.store.play(d.cur["id"])
     assert (row["tag"], row["why"]) == ("probe", "check the drop")
     assert d.store.pick() is None and catalog.resolved.count("ccccccccc_3") == 1
+
+
+def test_multi_song_request_fifo_and_slate_cli(make_daemon, capsys):
+    player = FakePlayer()
+    d = make_daemon(player=player, overrides={"wakes": {"include_slate": True}})
+    code, out = run(d, capsys, "queue", "voodoo prodigy")
+    assert code == 0 and "queued next:" in out
+    until(lambda: d.cur and d.cur["key"] == "Voodoo People — The Prodigy")
+
+    # Queue next + two explicit --after requests
+    code, out = run(d, capsys, "queue", "teardrop massive")
+    assert code == 0 and "queued next:" in out
+    code, out = run(d, capsys, "queue", "opus prydz", "--after")
+    assert code == 0 and "queued after (#1): Opus — Eric Prydz" in out
+    code, out = run(d, capsys, "queue", "bbbbbbbbbb2", "--after")
+    assert code == 0 and "queued after (#2): Voodoo Child — Jimi Hendrix" in out
+
+    _, st_out = run(d, capsys, "status")
+    assert "queued after: Opus — Eric Prydz, Voodoo Child — Jimi Hendrix" in st_out
+    _, rq_out = run(d, capsys, "requests")
+    assert "1. Opus — Eric Prydz" in rq_out and "2. Voodoo Child — Jimi Hendrix" in rq_out
+    # Teardrop starts -> Opus is promoted into `next`, Belfast remains in `requests`
+    until(lambda: player.state().ahead)
+    player.finish()
+    until(lambda: d.cur["key"] == "Teardrop — Massive Attack")
+    assert d.store.pick()["videoId"] == "ddddddddd-4"
+    assert [r["videoId"] for r in d.store.requests()] == ["bbbbbbbbbb2"]
+
+    # Clearing remaining requests leaves `next` intact
+    _, cl_out = run(d, capsys, "requests", "--clear")
+    assert "cleared 1 queued request(s)" in cl_out
+    assert d.store.requests() == [] and d.store.pick()["videoId"] == "ddddddddd-4"
+
+    # Slate CLI returns pacing + candidates and include_slate appends slate to track wakes
+    _, sl_out = run(d, capsys, "slate")
+    assert "pacing:" in sl_out
+    until(lambda: player.state().ahead)
+    player.finish()
+    until(lambda: d.cur["key"] == "Opus — Eric Prydz")
+    wakes = d.store.wakes_after(0)
+    assert any(w["kind"] == "track" and "|| slate:" in w["text"] for w in wakes)

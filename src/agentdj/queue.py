@@ -8,6 +8,7 @@ from __future__ import annotations
 import random
 import re
 import time
+from collections import Counter
 from collections.abc import Collection, Mapping
 from dataclasses import dataclass
 from typing import Any
@@ -176,19 +177,34 @@ def fallback(
     hour_window: int = 3,
     rng: random.Random | None = None,
     blocked: Collection[str] = (),  # case-folded artist names (Store.blocked)
+    max_artist_per_day: int = 2,
+    features: Mapping[str, Mapping[str, Any]] | None = None,
+    max_hf: float | None = None,
+    max_flat: float | None = None,
 ) -> Pick | None:
     """A track that went well before: liked, called a banger, or heard through at the desk with
     good focus or a smile. Never one ever skipped or disliked, nothing by a blocked artist (alone
-    or with others), nothing from the last avoid_recent_h, preferably one first played within
-    hour_window hours of this time of day."""
+    or with others), nothing from the last avoid_recent_h, respecting max_artist_per_day,
+    preferring texture-clean tracks and this time of day, weighted against 7-day overplay."""
     rng = rng or random.Random()
     blocked = set(blocked)
+    artist_24h: Counter[str] = Counter()
+    plays_7d: Counter[str] = Counter()
+    for t in plays:
+        age = now - float(t.get("start") or 0)
+        if age < 86400:
+            for ak in artist_keys(t.get("artist") or ""):
+                artist_24h[ak] += 1
+        if age < 7 * 86400 and t.get("videoId"):
+            plays_7d[t["videoId"]] += 1
+    capped = {ak for ak, c in artist_24h.items() if max_artist_per_day > 0 and c >= max_artist_per_day}
     bad = {
         t["videoId"]
         for t in plays
         if "dislike" in (t.get("feedback") or [])
         or t.get("ended") in ("user_skip", "dislike_skip")
         or (blocked and artist_keys(t.get("artist") or "") & blocked)
+        or (capped and artist_keys(t.get("artist") or "") & capped)
     }
     recent = {t["videoId"] for t in plays if t["start"] > now - avoid_recent_h * 3600}
     skip = bad | recent | set(exclude)
@@ -196,7 +212,8 @@ def fallback(
     def good(t: Mapping[str, Any]) -> bool:
         fb = t.get("feedback") or []
         focused = (t.get("kpm") or 0) >= 60 or (t.get("smile") or 0) >= 0.04
-        through = (t.get("heard_frac") or 0) >= 0.85 and t.get("ended") == "natural" and (t.get("face") or 0) >= 0.5
+        desk = (t.get("face") or 0) >= 0.5 or (t.get("kpm") or 0) >= 30
+        through = (t.get("heard_frac") or 0) >= 0.85 and t.get("ended") == "natural" and desk
         return "like" in fb or any("banger" in f for f in fb) or (through and focused)
 
     pool = {
@@ -206,9 +223,23 @@ def fallback(
     }
     if not pool:
         return None
+
+    def clean(t: Mapping[str, Any]) -> bool:
+        if not features:
+            return True
+        f = features.get(t["videoId"])
+        if not f or f.get("error"):
+            return True
+        if max_hf is not None and isinstance(f.get("hf"), (int, float)) and f["hf"] > max_hf:
+            return False
+        return not (max_flat is not None and isinstance(f.get("flat"), (int, float)) and f["flat"] > max_flat)
+
+    cands = [t for t in pool.values() if clean(t)] or list(pool.values())
     hour = time.localtime(now).tm_hour
-    near = [t for t in pool.values() if abs((time.localtime(t["start"]).tm_hour - hour + 12) % 24 - 12) <= hour_window]
-    t = rng.choice(near or list(pool.values()))
+    near = [t for t in cands if abs((time.localtime(t["start"]).tm_hour - hour + 12) % 24 - 12) <= hour_window]
+    bag = near or cands
+    weights = [1.0 / (1.0 + 2.0 * plays_7d[t["videoId"]]) for t in bag]
+    t = rng.choices(bag, weights=weights, k=1)[0]
     return Pick(
         t["videoId"],
         t["title"],

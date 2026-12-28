@@ -139,6 +139,50 @@ def test_fallback_prefers_this_time_of_day():
     assert {fallback(plays, NOW, rng=random.Random(i)).video_id for i in range(30)} == {"near"}
 
 
+def test_fallback_enforces_daily_artist_cap_and_texture_and_fatigue():
+    day = 86400
+    plays = [
+        _play("cap1", NOW - 3600, artist="Capped", feedback=["like"]),
+        _play("cap2", NOW - 7200, artist="Capped", feedback=["like"]),
+        _play("cap3", NOW - 2 * day, artist="Capped", feedback=["like"]),
+        _play("harsh", NOW - 2 * day, artist="Harsh", feedback=["like"]),
+        _play("clean", NOW - 2 * day, artist="Clean", feedback=["like"]),
+        _play("typing_hit", NOW - 2 * day, artist="Typist", heard_frac=0.95, face=0.05, kpm=110),
+    ]
+    feats = {
+        "harsh": {"hf": 0.06, "flat": 0.09},
+        "clean": {"hf": 0.01, "flat": 0.01},
+        "typing_hit": {"hf": 0.01, "flat": 0.01},
+    }
+    picked = {
+        fallback(
+            plays, NOW, rng=random.Random(i), max_artist_per_day=2, features=feats, max_hf=0.035, max_flat=0.06
+        ).video_id
+        for i in range(60)
+    }
+    assert picked == {"clean", "typing_hit"}
+    # If only the harsh track remains, fallback still returns it rather than stalling playback.
+    only_harsh = fallback(
+        plays,
+        NOW,
+        exclude={"clean", "typing_hit"},
+        rng=random.Random(0),
+        max_artist_per_day=2,
+        features=feats,
+        max_hf=0.035,
+        max_flat=0.06,
+    )
+    assert only_harsh is not None and only_harsh.video_id == "harsh"
+
+    # 7-day fatigue weighting favours fresh tracks over a track played 4 times this week.
+    fatigue_plays = [
+        _play("fresh", NOW - 8 * day, artist="Fresh", feedback=["like"]),
+        *(_play("hammered", NOW - (i + 1) * day, artist="Hammer", feedback=["like"]) for i in range(4)),
+    ]
+    picks = [fallback(fatigue_plays, NOW, rng=random.Random(i)).video_id for i in range(120)]
+    assert picks.count("fresh") > picks.count("hammered") * 3
+
+
 # --- queue guards
 
 
