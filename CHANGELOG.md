@@ -36,4 +36,7 @@ First release.
   and RNG pacing.
 - Explicit multi-song request queue (`agentdj queue --after` and `agentdj requests [--clear]`, also
   over MCP) that drains into the next-track slot in order.
+- Bayesian linear contextual bandit (`agentdj.learners.contextual.ContextualBandit`, LinTS over
+  continuous texture, mood, familiarity and 7-day fatigue features) and PPMI session co-listening
+  graph (`agentdj.sessions.SessionGraph`) powering candidate slate scoring and session neighbours.
 - Import of history from the `dj` prototype.

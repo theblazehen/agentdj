@@ -14,12 +14,15 @@ import re
 from collections import Counter, defaultdict
 from collections.abc import Collection, Mapping
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from agentdj.analyzers.essentia import decode_embedding
 from agentdj.learners.bandit import LANES, BanditLearner, lane
+from agentdj.learners.contextual import ContextualBandit, history_count_map
 from agentdj.plugins import artist_keys
 
+if TYPE_CHECKING:
+    from agentdj.sessions import SessionGraph
 # Scalar acoustic features used for similarity when EffNet embeddings are not cached yet.
 # Values are (key, center, scale) for z-like normalization into a comparable unit vector.
 SCALAR_SPEC: tuple[tuple[str, float, float], ...] = (
@@ -165,11 +168,18 @@ def texture_ok(f: Mapping[str, Any] | None, max_hf: float | None, max_flat: floa
 def fmt_slate_compact(slate: Mapping[str, Any]) -> str:
     """One-line slate summary suitable for appending to a track wake."""
     parts = [f"pacing={slate['pacing']} ({slate['pacing_why']})"]
+    if (tw := slate.get("taste_weights")) and tw.get("n_obs", 0) >= 10:
+        pos = ",".join(f"+{k}" for k, _ in tw.get("positive", [])[:2])
+        neg = ",".join(f"-{k}" for k, _ in tw.get("negative", [])[:2])
+        cue = " ".join(x for x in (pos, neg) if x)
+        if cue:
+            parts.append(f"lints={cue}")
     if capped := slate.get("capped_artists"):
         parts.append(f"daily-cap={', '.join(capped[:6])}")
-    cands = [
-        f"[{c['bucket']}] {c['title']} — {c['artist']} ({c['videoId']}: {c['reason']})" for c in slate["candidates"]
-    ]
+    cands = []
+    for c in slate["candidates"]:
+        pred = f" LinTS {c['pred']['mean']:+.2f}" if c.get("pred") else ""
+        cands.append(f"[{c['bucket']}] {c['title']} — {c['artist']} ({c['videoId']}{pred}: {c['reason']})")
     if cands:
         parts.append(" | ".join(cands))
     return "slate: " + " ; ".join(parts)
@@ -214,6 +224,8 @@ def build_slate(
     blocked: Collection[str] = (),
     exclude: Collection[str] = (),
     history_cuts: list[dict[str, Any]] | None = None,
+    session_graph: SessionGraph | None = None,
+    contextual: ContextualBandit | None = None,
     learner: BanditLearner | None = None,
     context: tuple[str, bool] = ("afternoon", True),
     n: int = 6,
@@ -286,6 +298,19 @@ def build_slate(
             recent_lanes.append(ln)
     pacing, pacing_why = _pick_pacing(recent_lanes, rng)
 
+    hist_counts = history_count_map(history_cuts)
+    sampled_w = contextual.sample_weights(rng) if contextual is not None else None
+
+    def score_track(vid: str) -> dict[str, float] | None:
+        if contextual is None:
+            return None
+        return contextual.predict(
+            features.get(vid),
+            history_plays=hist_counts.get(vid, 0),
+            plays_7d=plays_7d[vid],
+            sampled_w=sampled_w,
+        )
+
     chosen: list[dict[str, Any]] = []
     used_vids: set[str] = set()
     used_artists: set[str] = set()
@@ -302,14 +327,16 @@ def build_slate(
                 "lane": ln,
                 "hf": f.get("hf"),
                 "flat": f.get("flat"),
+                "pred": score_track(vid),
                 "reason": reason,
             }
         )
         used_vids.add(vid)
         used_artists.update(artist_keys(artist))
 
-    # 1. Audio neighbours of explicitly liked tracks (up to max(1, n // 3)).
-    n_like = max(1, n // 3)
+    has_sessions = session_graph is not None and bool(session_graph.neighbors)
+    # 1. Audio neighbours of explicitly liked tracks.
+    n_like = max(1, n // (4 if has_sessions else 3))
     liked_seeds = []
     seen_seed: set[str] = set()
     for t in reversed(liked_plays):
@@ -332,8 +359,10 @@ def build_slate(
                     best_sim = s
                     best_seed = f"{seed['title']} — {seed['artist']}"
             if best_sim > 0.2:
-                # Apply 7-day fatigue penalty so overplayed tracks cool down.
+                # Apply 7-day fatigue penalty and blend in LinTS Thompson draw when available.
                 adj = best_sim / (1.0 + 0.35 * plays_7d[vid])
+                if pr := score_track(vid):
+                    adj += 0.15 * max(-1.5, min(1.5, pr["draw"]))
                 scored_nbrs.append((adj, vid, title, artist, f"near liked {best_seed} (sim {best_sim:.2f})"))
         scored_nbrs.sort(key=lambda x: x[0], reverse=True)
         # Sample from top candidates rather than always taking the exact #1 deterministically.
@@ -346,8 +375,42 @@ def build_slate(
             if eligible(vid, artist, used_vids, used_artists):
                 take(vid, title, artist, "liked_neighbor", reason)
 
+    # 1b. Session co-listening neighbours (cultural transitions from timestamped history).
+    if has_sessions and session_graph is not None:
+        n_sess = max(1, n // 4)
+        seed_ids: list[str] = []
+        # Seed from current/most-recent plays and recent likes.
+        for t in reversed(plays[-5:]):
+            if (vid := t.get("videoId")) and vid not in seed_ids and vid not in bad_vids:
+                seed_ids.append(vid)
+        for t in reversed(liked_plays[-5:]):
+            if (vid := t.get("videoId")) and vid not in seed_ids:
+                seed_ids.append(vid)
+        sess_hits = session_graph.query(seed_ids[:8], limit=max(n_sess * 12, 24))
+        scored_sess: list[tuple[float, dict[str, Any]]] = []
+        for hit in sess_hits:
+            vid = hit["videoId"]
+            if not eligible(vid, hit["artist"], used_vids, used_artists):
+                continue
+            s = hit["score"] / (1.0 + 0.35 * plays_7d[vid])
+            if pr := score_track(vid):
+                s += 0.15 * max(-1.5, min(1.5, pr["draw"]))
+            scored_sess.append((s + rng.uniform(-0.06, 0.06), hit))
+        scored_sess.sort(key=lambda x: x[0], reverse=True)
+        for _, hit in scored_sess:
+            if sum(1 for c in chosen if c["bucket"] == "session_neighbor") >= n_sess:
+                break
+            if eligible(hit["videoId"], hit["artist"], used_vids, used_artists):
+                take(
+                    hit["videoId"],
+                    hit["title"],
+                    hit["artist"],
+                    "session_neighbor",
+                    f"co-listened with {hit['seed']} ({hit['plays']} plays)",
+                )
+
     # 2. History deep cuts: unplayed / dormant favourites from Takeout history or older plays.
-    n_hist = max(1, n // 3)
+    n_hist = max(1, n // (4 if has_sessions else 3))
     hist_pool: list[tuple[float, str, str, str, str]] = []
     if history_cuts:
         for row in history_cuts:
@@ -406,7 +469,9 @@ def build_slate(
         if not ln:
             continue
         freshness = 1.0 / (1.0 + 2.0 * plays_7d[vid])
-        by_lane[ln].append((freshness + rng.uniform(0, 0.35), vid, title, artist))
+        pr = score_track(vid)
+        bonus = 0.25 * max(-1.5, min(1.5, pr["draw"])) if pr else 0.0
+        by_lane[ln].append((freshness + bonus + rng.uniform(0, 0.30), vid, title, artist))
 
     for ln in target_lanes:
         if len(chosen) >= n:
@@ -425,5 +490,6 @@ def build_slate(
         "pacing_why": pacing_why,
         "recent_lanes": recent_lanes[-5:],
         "capped_artists": sorted(capped_artists),
+        "taste_weights": contextual.weights_summary() if contextual is not None else None,
         "candidates": chosen,
     }

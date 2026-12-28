@@ -261,8 +261,11 @@ play changes. Thresholds come from `[wakes]`.
   the agent's one-track-ahead model.
 - Anti-collapse candidate slate (`agentdj slate`, MCP `slate`, optional `[wakes] include_slate`):
   assembles liked-track audio neighbours (1280-d Discogs-EffNet `effnet_b64` cosine similarity,
-  falling back to standardized scalar features), normalized unplayed/dormant history deep cuts,
-  under-sampled lane probes, daily-capped artists and a true-RNG pacing hint.
+  falling back to standardized scalar features), PPMI session co-listening neighbours from
+  timestamped history (`agentdj.sessions.SessionGraph`), normalized unplayed/dormant history deep
+  cuts, under-sampled lane probes, daily-capped artists, a pure-Python Bayesian linear contextual
+  bandit (`agentdj.learners.contextual.ContextualBandit`, LinTS over continuous spectral/mood,
+  familiarity and 7-day fatigue features) and a true-RNG pacing hint.
 - A pick that fails to load (resolving fails, or the player ends this load of it in an error before
   it plays, even when the same URL played before) joins the failed set and raises `load_failed`.
 - A load is planned against the agent's pick at that moment; if the agent queues something else

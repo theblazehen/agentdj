@@ -83,6 +83,12 @@ def fmt_slate(res: dict) -> str:
     out = [f"pacing: {res['pacing']} ({res['pacing_why']})"]
     if res.get("recent_lanes"):
         out.append("recent lanes: " + " -> ".join(res["recent_lanes"]))
+    if (tw := res.get("taste_weights")) and tw.get("n_obs", 0) >= 5:
+        pos = ", ".join(f"{k} {v:+.2f}" for k, v in tw.get("positive", []))
+        neg = ", ".join(f"{k} {v:+.2f}" for k, v in tw.get("negative", []))
+        parts = [x for x in (f"+[{pos}]" if pos else "", f"-[{neg}]" if neg else "") if x]
+        if parts:
+            out.append(f"LinTS ({tw['n_obs']} plays): {'  '.join(parts)}")
     if res.get("capped_artists"):
         out.append("at daily cap: " + ", ".join(res["capped_artists"]))
     for c in res.get("candidates", []):
@@ -93,6 +99,8 @@ def fmt_slate(res: dict) -> str:
             tex.append(f"flat {c['flat']}")
         if c.get("lane"):
             tex.append(c["lane"])
+        if pr := c.get("pred"):
+            tex.append(f"LinTS {pr['mean']:+.2f}±{pr['sd']:.2f}")
         meta = f" [{', '.join(tex)}]" if tex else ""
         out.append(f"  [{c['bucket']}] {c['title']} — {c['artist']} {c['videoId']}{meta} | {c['reason']}")
     if not res.get("candidates"):

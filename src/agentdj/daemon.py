@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import Any
 
 from agentdj import config as cfgmod
+from agentdj import sessions as sessmod
 from agentdj import slate as slatemod
 from agentdj import summary as summ
 from agentdj.analyzers.essentia import fmt_features
@@ -159,7 +160,7 @@ class Daemon:
         self.loop_thread: threading.Thread | None = None
         self.api: ApiServer | None = None
         self.started: list[Sensor] = []  # sensors start() has started, for stop()
-        self._history_cache: tuple[str, float, list[dict[str, Any]]] | None = None
+        self._history_cache: tuple[str, float, list[dict[str, Any]], sessmod.SessionGraph] | None = None
 
     # ------------------------------------------------------------ construction
 
@@ -1043,23 +1044,25 @@ class Daemon:
         recent_input = last_input is not None and now - float(last_input) <= 120.0
         return bool((self.live.get("camera_ok") and self.live.get("present")) or recent_input)
 
-    def _history_cuts(self) -> list[dict[str, Any]]:
+    def _history_data(self) -> tuple[list[dict[str, Any]], sessmod.SessionGraph | None]:
         sc = self.cfg.get("slate", {})
         path = str(sc.get("history") or "").strip()
         if not path:
-            return []
+            return [], None
         p = Path(path).expanduser()
         if not p.is_file():
-            return []
+            return [], None
         mtime = p.stat().st_mtime
         if self._history_cache and self._history_cache[0] == str(p) and self._history_cache[1] == mtime:
-            return self._history_cache[2]
+            return self._history_cache[2], self._history_cache[3]
         cuts = slatemod.load_history_cuts(p, min_plays=int(sc.get("min_plays", 4)))
-        self._history_cache = (str(p), mtime, cuts)
-        return cuts
+        graph = sessmod.SessionGraph.from_jsonl(p)
+        self._history_cache = (str(p), mtime, cuts, graph)
+        return cuts, graph
 
     def _build_slate(self, n: int | None = None, strict_texture: bool = True, now: float | None = None) -> dict:
         from agentdj.learners.bandit import BanditLearner, daypart
+        from agentdj.learners.contextual import ContextualBandit, history_count_map
 
         now = time.time() if now is None else now
         sc = self.cfg.get("slate", {})
@@ -1069,14 +1072,27 @@ class Daemon:
         for req in self.store.requests():
             exclude.add(req["videoId"])
         bandit = self.learner if isinstance(self.learner, BanditLearner) else None
+        plays = self.store.plays()
+        feats = self.store.all_features()
+        cuts, graph = self._history_data()
+        kpm_after = bandit.kpm_valid_after if bandit is not None else 0.0
+        contextual = ContextualBandit.fit(
+            plays,
+            feats,
+            now,
+            kpm_valid_after=kpm_after,
+            history_counts=history_count_map(cuts),
+        )
         return slatemod.build_slate(
-            self.store.plays(),
-            self.store.all_features(),
+            plays,
+            feats,
             self.store.all_tracks(),
             now=now,
             blocked=self.store.blocked(),
             exclude=exclude,
-            history_cuts=self._history_cuts(),
+            history_cuts=cuts,
+            session_graph=graph,
+            contextual=contextual,
             learner=bandit,
             context=(daypart(now), self._at_desk_now(now)),
             n=int(n if n is not None else sc.get("n", 6)),
