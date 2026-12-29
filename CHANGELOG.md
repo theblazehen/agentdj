@@ -22,6 +22,9 @@ First release.
   test for comparing tagged picks.
 - Track analysis with Essentia: moods, genres, valence and arousal, tempo, key, brightness and
   vocal share.
+- `agentdj web`: a now-playing page with the agent's reason for each pick, feedback, requests and what
+  the sensors report. It also works as a phone remote, with a token.
+- `agentdj doctor` checks the setup, and a skill teaches agents to DJ.
 - CLI and an MCP server (stdio) with a `wait` tool, wake notifications and Claude Code channel
   events.
 - Example rofi menu (`examples/dj-menu`) for feedback, skip and pause from a hotkey.

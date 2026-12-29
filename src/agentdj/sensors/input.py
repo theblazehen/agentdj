@@ -148,11 +148,16 @@ class InputSensor(BaseSensor):
 
     def run(self) -> None:
         fds: dict[int, str] = {}
+        denied = 0
         for p, kind in devices(Path("/proc/bus/input/devices").read_text(), self.ignore).items():
             try:
                 fds[os.open(p, os.O_RDONLY | os.O_NONBLOCK)] = kind
+            except PermissionError:
+                denied += 1
             except OSError as e:
                 self.log(f"cannot open {p}: {e}")
+        if denied:
+            self.log(f"no permission to read {denied} input devices; that needs the `input` group")
         try:
             while fds and not self.stopping.is_set():
                 ready, _, _ = select.select(list(fds), [], [], 1)

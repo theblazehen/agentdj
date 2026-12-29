@@ -1,0 +1,202 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>agentdj</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand">
+        <svg class="brand-mark" viewBox="0 0 20 20" width="20" height="20" aria-hidden="true">
+          <circle cx="9.5" cy="10" r="7.5" fill="none" stroke="currentColor" stroke-width="1.5"/>
+          <circle cx="9.5" cy="10" r="2.2" fill="currentColor"/>
+          <path d="M16.2 4.2 L13.4 11.4" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
+          <circle cx="13.2" cy="11.9" r="1.4" class="mark-accent"/>
+        </svg>
+        <span class="brand-name">agentdj</span>
+      </div>
+
+      <div class="topbar-right">
+        <div class="conn-status" id="conn-status" role="status" aria-live="polite">
+          <span class="status-dot" id="status-dot"></span>
+          <span class="status-text" id="status-label">Connecting</span>
+        </div>
+        <div class="vol-pill" role="group" aria-label="Volume">
+          <button type="button" class="vol-step" id="btn-vol-down" aria-label="Decrease volume by 5">-</button>
+          <span class="vol-level num" id="vol-level">--</span>
+          <button type="button" class="vol-step" id="btn-vol-up" aria-label="Increase volume by 5">+</button>
+        </div>
+        <button type="button" class="btn btn-quiet btn-compact" id="btn-theme" aria-label="Switch colour theme">Light</button>
+      </div>
+    </div>
+  </header>
+
+  <main class="workspace" id="workspace">
+    <div class="notice notice-error" id="error-banner" role="alert" hidden>
+      <div class="notice-body">
+        <strong id="error-title">Daemon unreachable</strong>
+        <span id="error-detail">Could not reach the local daemon.</span>
+      </div>
+      <button type="button" class="btn btn-quiet btn-compact" id="btn-retry">Retry</button>
+    </div>
+
+    <div class="layout">
+      <div class="col-main">
+        <section class="panel panel-now" aria-labelledby="track-title">
+          <div class="now-hero">
+            <div class="sleeve-frame" id="sleeve-frame" aria-hidden="true"></div>
+            <div class="now-body">
+              <div class="now-meta">
+                <div class="source-row" id="source-row">
+                  <span class="source-label" id="source-label">Connecting</span>
+                  <span class="tag-chip" id="track-tag" hidden></span>
+                </div>
+                <h1 class="track-title" id="track-title">Nothing playing</h1>
+                <p class="track-artist" id="track-artist">Waiting for the local daemon.</p>
+                <div class="feature-line num" id="feature-line" hidden></div>
+              </div>
+
+              <div class="why-box" id="why-box">
+                <span class="why-label" id="why-label">Status</span>
+                <p class="why-text" id="why-text">Connecting to the local agentdj daemon.</p>
+                <div class="play-notes" id="play-notes" hidden></div>
+              </div>
+            </div>
+          </div>
+
+          <div class="progress-block">
+            <div class="progress-track" role="progressbar" aria-label="Track progress" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="progress-track">
+              <div class="progress-fill" id="progress-fill"></div>
+            </div>
+            <div class="progress-times">
+              <span class="num" id="time-pos">0:00</span>
+              <span class="progress-note" id="progress-note"></span>
+              <span class="num" id="time-len">0:00</span>
+            </div>
+          </div>
+
+          <div class="controls-row">
+            <div class="controls-primary">
+              <button type="button" class="btn btn-primary" id="btn-pause">Pause</button>
+              <button type="button" class="btn btn-secondary" id="btn-skip">Skip</button>
+            </div>
+            <div class="controls-feedback">
+              <button type="button" class="btn btn-secondary" id="btn-like">Like</button>
+              <button type="button" class="btn btn-secondary" id="btn-dislike">Dislike</button>
+              <button type="button" class="btn btn-secondary" id="btn-dislike-skip">Dislike &amp; skip</button>
+            </div>
+          </div>
+
+          <div class="action-msg" id="action-msg" role="status" aria-live="polite" hidden></div>
+
+          <form class="composer" id="say-form" autocomplete="off">
+            <label class="sr-only" for="say-input">Tell the DJ</label>
+            <input
+              type="text"
+              id="say-input"
+              class="text-input"
+              placeholder="Tell the DJ what to change..."
+              maxlength="280"
+            >
+            <button type="submit" class="btn btn-secondary" id="btn-say">Send</button>
+          </form>
+        </section>
+
+        <section class="panel panel-recent" aria-labelledby="heading-recent">
+          <div class="panel-head">
+            <h2 class="panel-title" id="heading-recent">Recent plays</h2>
+            <div class="panel-head-right">
+              <span class="panel-meta num" id="recent-count">0</span>
+              <button type="button" class="link-btn" id="btn-recent-toggle" hidden>Show all</button>
+            </div>
+          </div>
+          <div class="recent-list" id="recent-list">
+            <div class="empty-slot">No completed plays recorded yet.</div>
+          </div>
+        </section>
+      </div>
+
+      <div class="col-side">
+        <section class="panel panel-queue" aria-labelledby="heading-queue">
+          <div class="panel-head">
+            <h2 class="panel-title" id="heading-queue">Up next</h2>
+            <span class="panel-meta" id="next-source-meta"></span>
+          </div>
+
+          <div class="next-slot" id="next-slot">
+            <div class="empty-slot">No agent pick queued yet.</div>
+          </div>
+
+          <div class="failed-box" id="failed-box" hidden>
+            <span class="failed-label">Failed to load:</span>
+            <span id="failed-list"></span>
+          </div>
+
+          <div class="subhead-row">
+            <h3 class="subhead">Queued after <span class="num muted-inline" id="req-count">0</span></h3>
+            <button type="button" class="link-btn" id="btn-clear-reqs" hidden>Clear queue</button>
+          </div>
+
+          <div class="req-list" id="req-list">
+            <div class="empty-slot">No songs queued behind the next pick.</div>
+          </div>
+
+          <form class="queue-form" id="queue-form" autocomplete="off">
+            <label class="sr-only" for="queue-input">Request a song</label>
+            <input
+              type="text"
+              id="queue-input"
+              class="text-input"
+              placeholder="Artist and song"
+              maxlength="160"
+            >
+            <div class="queue-actions">
+              <button type="submit" class="btn btn-secondary" id="btn-queue-next" data-after="0">Play next</button>
+              <button type="submit" class="btn btn-secondary" id="btn-queue-after" data-after="1">Add to queue</button>
+            </div>
+            <div class="queue-feedback" id="queue-feedback" role="status" aria-live="polite" hidden></div>
+            <div class="hit-list" id="hit-list" hidden></div>
+          </form>
+        </section>
+
+        <section class="panel panel-sensing" aria-labelledby="heading-sensing">
+          <div class="panel-head">
+            <h2 class="panel-title" id="heading-sensing">What the DJ senses</h2>
+            <span class="panel-meta num" id="bucket-age"></span>
+          </div>
+
+          <div class="sensor-grid" id="sensor-grid">
+            <div class="sensor-cell">
+              <span class="sensor-label">Presence</span>
+              <span class="sensor-value is-absent" id="s-presence">&#8212;</span>
+              <span class="sensor-sub" id="s-presence-sub"></span>
+            </div>
+            <div class="sensor-cell">
+              <span class="sensor-label">Input</span>
+              <span class="sensor-value num is-absent" id="s-input">&#8212;</span>
+              <span class="sensor-sub num" id="s-input-sub"></span>
+            </div>
+            <div class="sensor-cell">
+              <span class="sensor-label">Focused window</span>
+              <span class="sensor-value is-absent" id="s-window">&#8212;</span>
+              <span class="sensor-sub num" id="s-window-sub"></span>
+            </div>
+            <div class="sensor-cell">
+              <span class="sensor-label">Speaker audio</span>
+              <span class="sensor-value num is-absent" id="s-audio">&#8212;</span>
+              <span class="sensor-sub num" id="s-audio-sub"></span>
+            </div>
+          </div>
+
+          <div class="sensor-extra" id="sensor-extra" hidden></div>
+        </section>
+      </div>
+    </div>
+  </main>
+
+  <script src="app.js" defer></script>
+</body>
+</html>

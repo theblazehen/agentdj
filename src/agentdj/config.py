@@ -43,12 +43,12 @@ DEFAULTS: dict[str, Any] = {
     },
     # sensor_text_h: how long sensor text in wakes (room transcript lines, overheard quotes) is kept
     "retention": {"aggregated_days": 2.0, "sensor_text_h": 6.0},
-    "sensors": {"enabled": ["input", "window"]},
+    "sensors": {"enabled": []},  # each one is opt-in
     "player": {
         "use": "mpv",
         "mpv": {
             "socket": "$XDG_RUNTIME_DIR/agentdj-mpv.sock",
-            "spawn": "systemd-run",  # systemd-run (survives daemon restarts) | child | none
+            "spawn": "auto",  # systemd-run (the music survives daemon restarts) where it works, else child | none
             "unit": "agentdj-mpv",
             "volume": 70,
             "args": [],

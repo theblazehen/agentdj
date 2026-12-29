@@ -1,6 +1,6 @@
-"""Focused window on Hyprland, from its event socket (socket2): time per window class, time per
-window title, and focus switches. Titles are kept per bucket only for the retention window; the
-per-play top titles outlive them in the play summary."""
+"""Focused window on Hyprland, from its event socket (socket2): time per window class, focus
+switches and, with `include_titles`, time per window title. Titles are kept per bucket only for the
+retention window; the per-play top titles outlive them in the play summary, which wakes the agent."""
 
 from __future__ import annotations
 
@@ -53,7 +53,8 @@ class WindowSensor(BaseSensor):
     def _account(self, now: float) -> None:
         dt, self.mark = now - self.mark, now
         self.time_cls[self.cls] += dt
-        self.time_title[f"{self.cls}: {self.title[:70]}"] += dt
+        if self.config.get("include_titles"):
+            self.time_title[f"{self.cls}: {self.title[:70]}"] += dt
 
     def take(self) -> dict[str, Any]:
         with self.lock:
@@ -93,6 +94,7 @@ class WindowSensor(BaseSensor):
                 self.cls, self.title = w.get("class") or "?", w.get("title", "")
         except (OSError, ValueError) as e:
             self.log(f"initial window unknown: {e}")
+        said = ""
         while not self.stopping.is_set():
             try:
                 s = socket.socket(socket.AF_UNIX)
@@ -102,5 +104,7 @@ class WindowSensor(BaseSensor):
                     if self.stopping.is_set():
                         break
             except OSError as e:
-                self.log(f"{e}; reconnecting")
+                if str(e) != said:  # once per cause: there may never be a Hyprland to connect to
+                    self.log(f"{e}; will keep trying")
+                said = str(e)
                 self.stopping.wait(5)

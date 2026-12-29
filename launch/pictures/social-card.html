@@ -1,0 +1,144 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>agentdj social card</title>
+  <style>
+    @font-face {
+      font-family: "Inter";
+      font-style: normal;
+      font-weight: 400;
+      src: url("../../src/agentdj/web/fonts/inter-latin-400.woff2") format("woff2");
+    }
+    @font-face {
+      font-family: "Inter";
+      font-style: normal;
+      font-weight: 500;
+      src: url("../../src/agentdj/web/fonts/inter-latin-500.woff2") format("woff2");
+    }
+    @font-face {
+      font-family: "Inter";
+      font-style: normal;
+      font-weight: 600;
+      src: url("../../src/agentdj/web/fonts/inter-latin-600.woff2") format("woff2");
+    }
+
+    *, *::before, *::after { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 1200px;
+      height: 630px;
+      overflow: hidden;
+      background: #0c0b0a;
+      color: #ffffff;
+      font-family: "Inter", system-ui, sans-serif;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    .card {
+      width: 1200px;
+      height: 630px;
+      padding: 44px 44px 44px 52px;
+      display: grid;
+      grid-template-columns: 372px 1fr;
+      gap: 36px;
+      align-items: stretch;
+      background: #0c0b0a;
+    }
+
+    .left {
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      padding: 8px 0;
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 11px;
+      font-size: 20px;
+      font-weight: 600;
+      letter-spacing: -0.02em;
+      color: #ffffff;
+    }
+
+    .copy {
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+    }
+
+    h1 {
+      margin: 0;
+      font-size: 50px;
+      font-weight: 600;
+      line-height: 1.03;
+      letter-spacing: -0.035em;
+      color: #ffffff;
+    }
+
+    p {
+      margin: 0;
+      font-size: 18px;
+      line-height: 1.45;
+      color: #b8b3ab;
+    }
+
+    .url {
+      font-size: 15px;
+      color: #989289;
+    }
+
+    .right {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      min-width: 0;
+    }
+
+    .panel-frame {
+      width: 100%;
+      background: #151412;
+      border: 1px solid #2b2824;
+      border-radius: 18px;
+      overflow: hidden;
+    }
+
+    .panel-frame img {
+      display: block;
+      width: 100%;
+      height: auto;
+    }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <div class="left">
+      <div class="brand">
+        <svg viewBox="0 0 20 20" width="24" height="24" aria-hidden="true">
+          <circle cx="9.5" cy="10" r="7.5" fill="none" stroke="#ffffff" stroke-width="1.5"/>
+          <circle cx="9.5" cy="10" r="2.2" fill="#ffffff"/>
+          <path d="M16.2 4.2 L13.4 11.4" fill="none" stroke="#ffffff" stroke-width="1.5" stroke-linecap="round"/>
+          <circle cx="13.2" cy="11.9" r="1.4" fill="#e8a23b"/>
+        </svg>
+        <span>agentdj</span>
+      </div>
+
+      <div class="copy">
+        <h1>An AI agent<br>as your DJ.</h1>
+        <p>Picks one track ahead, explains every choice, and learns from your skips and focus.</p>
+      </div>
+
+      <div class="url">github.com/theblazehen/agentdj</div>
+    </div>
+
+    <div class="right">
+      <div class="panel-frame">
+        <img src="screen-now-crop.png" alt="agentdj generated sleeve and pick rationale">
+      </div>
+    </div>
+  </div>
+</body>
+</html>
