@@ -28,9 +28,9 @@ First release.
 - CLI and an MCP server (stdio) with a `wait` tool, wake notifications and Claude Code channel
   events.
 - Example rofi menu (`examples/dj-menu`) for feedback, skip and pause from a hotkey.
-- Learner `at_desk` detection now counts keyboard/mouse activity alongside webcam face coverage, so
-  high-focus typing plays are no longer dropped as away when the camera misses the listener's face.
-- Essentia analyzer now saves the mean-pooled, unit-normalised 1280-d Discogs-EffNet audio
+- The learner takes you to be at your desk when the webcam sees your face or you use the keyboard or
+  mouse.
+- The Essentia analyzer saves the mean-pooled, unit-normalised 1280-d Discogs-EffNet audio
   embedding (`effnet_b64`) alongside scalar features at no extra inference cost.
 - Smarter fallback selection: enforces daily per-artist caps, prefers texture-clean tracks
   (`max_hf` / `max_flat`), and down-weights tracks played repeatedly over the last 7 days.
@@ -42,4 +42,3 @@ First release.
 - Bayesian linear contextual bandit (`agentdj.learners.contextual.ContextualBandit`, LinTS over
   continuous texture, mood, familiarity and 7-day fatigue features) and PPMI session co-listening
   graph (`agentdj.sessions.SessionGraph`) powering candidate slate scoring and session neighbours.
-- Import of history from the `dj` prototype.

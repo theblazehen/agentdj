@@ -197,7 +197,7 @@ Tools: `status`, `queue`, `search`, `analyze`, `similar`, `history`, `feedback`,
 Wakes reach the agent in one of three ways:
 
 - **Any MCP client**: call the `wait` tool in a loop. It returns the new wakes, or "nothing yet"
-  after at most about five minutes, so client tool deadlines never hit. Clients that handle custom
+  after at most about five minutes. Clients that handle custom
   notifications also get `notifications/agentdj/wake` with `{id, t, kind, text}`.
 - **Claude Code**: register the server with the channel flag, e.g. in `.mcp.json`:
 
