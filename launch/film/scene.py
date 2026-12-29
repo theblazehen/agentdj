@@ -591,6 +591,10 @@ def keys(f):
     for g in (f - 1, f, f + 1):
         src = f if o_cut(f, g, cuts) else g
         place(src / T.FPS)
+        for k, o in records.items():  # one that appears or vanishes must not blur across the room
+            here = record(k, f / T.FPS)
+            if (o.location == HIDE) != (here[0] == HIDE):
+                o.location, o.rotation_euler = here
         for o in moving:
             if o is not cam:
                 o.keyframe_insert("location", frame=g)
