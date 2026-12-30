@@ -174,7 +174,7 @@ def test_controls(session):
     s.tool("queue", query="opus prydz")
     until(lambda: player.state().ahead)
     s.tool("skip")
-    until(lambda: d.cur["key"] == "Opus — Eric Prydz")
+    until(lambda: d.cur and d.cur["key"] == "Opus — Eric Prydz")
     assert d.store.plays()[-1]["ended"] == "agent_skip"
     assert "playing: Opus — Eric Prydz" in s.tool("status")["text"] or "paused: Opus" in s.tool("status")["text"]
     assert "Voodoo People — The Prodigy" in s.tool("history")["text"]

@@ -88,11 +88,11 @@ def test_agent_skip_and_natural_end(make_daemon, capsys):
     run(d, capsys, "queue", "teardrop massive")
     until(lambda: player.state().ahead)
     run(d, capsys, "now")
-    until(lambda: d.cur["key"] == "Teardrop — Massive Attack")
+    until(lambda: d.cur and d.cur["key"] == "Teardrop — Massive Attack")
     run(d, capsys, "queue", "opus prydz")
     until(lambda: player.state().ahead)
     player.finish()
-    until(lambda: d.cur["key"] == "Opus — Eric Prydz")
+    until(lambda: d.cur and d.cur["key"] == "Opus — Eric Prydz")
     ends = [(p["title"], p["ended"], p["end_reliability"]) for p in d.store.plays()]
     assert ends == [("Voodoo People", "agent_skip", "exact"), ("Teardrop", "natural", "exact")]
 
@@ -798,7 +798,8 @@ def test_the_loaded_pick_queued_again_with_another_tag_plays_under_it(make_daemo
     assert catalog.resolved.count("ccccccccc_3") == 1  # relabelled, not loaded again
 
 
-def test_lanes_without_a_camera_use_the_away_context_past_plays_are_filed_under(make_daemon):
+def test_lanes_without_a_camera_use_the_away_context_past_plays_are_filed_under(make_daemon, monkeypatch):
+    monkeypatch.setattr("agentdj.learners.bandit.daypart", lambda t: "morning")  # the plays are an hour old
     d = make_daemon(serve=False)  # no face sensor
     now = time.time()
     feats = {"aggressive": 0.8, "relaxed": 0.1, "voice": 0.2, "electronic": 0.9}
@@ -937,7 +938,7 @@ def test_multi_song_request_fifo_and_slate_cli(make_daemon, capsys):
     # Teardrop starts -> Opus is promoted into `next`, Belfast remains in `requests`
     until(lambda: player.state().ahead)
     player.finish()
-    until(lambda: d.cur["key"] == "Teardrop — Massive Attack")
+    until(lambda: d.cur and d.cur["key"] == "Teardrop — Massive Attack")
     assert d.store.pick()["videoId"] == "ddddddddd-4"
     assert [r["videoId"] for r in d.store.requests()] == ["bbbbbbbbbb2"]
 
@@ -951,6 +952,6 @@ def test_multi_song_request_fifo_and_slate_cli(make_daemon, capsys):
     assert "pacing:" in sl_out
     until(lambda: player.state().ahead)
     player.finish()
-    until(lambda: d.cur["key"] == "Opus — Eric Prydz")
+    until(lambda: d.cur and d.cur["key"] == "Opus — Eric Prydz")
     wakes = d.store.wakes_after(0)
     assert any(w["kind"] == "track" and "|| slate:" in w["text"] for w in wakes)

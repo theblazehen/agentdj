@@ -87,6 +87,9 @@ class FakePlayer:
     def toggle_pause(self) -> None:
         self.paused = not self.paused
 
+    def get_volume(self) -> float | None:
+        return self.volume
+
     def add_volume(self, delta: int) -> None:
         self.volume += delta
 

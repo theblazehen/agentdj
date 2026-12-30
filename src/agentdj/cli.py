@@ -31,6 +31,8 @@ def fmt_status(res: dict) -> str:
     if p and p["key"]:
         heard = f" heard {mmss(t['heard'])}" if t else ""
         out.append(f"{p['status']}: {p['key']} {mmss(p['pos'])}/{mmss(p['length'])}{heard}")
+        if t and (t.get("why") or t.get("tag")):
+            out.append("picked: " + " ".join(x for x in (t.get("tag") and f"[{t['tag']}]", t.get("why")) if x))
     elif p:
         after = t["key"] if t else res.get("last_key")
         out.append(f"{p['status']}" + (f" after {after}" if after else ""))
@@ -187,6 +189,12 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("daemon", help="run the daemon in the foreground")
     m = sub.add_parser("mcp", help="run the MCP server on stdio")
     m.add_argument("--claude-channel", action="store_true", help="also push wakes as Claude Code channel events")
+    wb = sub.add_parser("web", help="serve the now-playing page")
+    wb.add_argument(
+        "--host", default="127.0.0.1", help="0.0.0.0 to open it from a phone or tablet, with the printed link"
+    )
+    wb.add_argument("--port", type=int, default=8765)
+    sub.add_parser("doctor", help="check mpv, YouTube, the sensors and the daemon")
     q = sub.add_parser("queue", help="make a song the next track (search query, or an 11-character videoId)")
     q.add_argument("query", help=QUERY_HELP)
     q.add_argument("--pick", type=int, default=0, help="which search hit to queue")
@@ -196,6 +204,7 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("now", help="agent: skip to the queued track")
     st = sub.add_parser("status", help="what plays, what's next, recent track summaries")
     st.add_argument("-n", type=int, default=3)
+    st.add_argument("--json", action="store_true", help="everything the daemon reports, e.g. for a status bar")
     s = sub.add_parser("search", help="search songs; marks songs played in the last 16 h")
     s.add_argument("query")
     for name, text in (
@@ -243,7 +252,8 @@ def build_parser() -> argparse.ArgumentParser:
 def run(a: argparse.Namespace, c: Client) -> int:
     cmd = a.cmd
     if cmd == "status":
-        print(fmt_status(c.call("status", n=a.n)))
+        res = c.call("status", n=a.n)
+        print(json.dumps(res, ensure_ascii=False) if a.json else fmt_status(res))
     elif cmd == "queue":
         qkw = {"after": True} if a.after else {}
         res = c.call("queue", query=a.query, pick=a.pick, tag=a.tag, why=a.why, **qkw)
@@ -306,6 +316,14 @@ def main(argv: list[str] | None = None) -> int:
 
         McpServer(sock, claude_channel=a.claude_channel).serve()
         return 0
+    if a.cmd == "web":
+        from agentdj.web import serve
+
+        return serve(sock, a.host, a.port)
+    if a.cmd == "doctor":
+        from agentdj.doctor import main as doctor_main
+
+        return doctor_main(cfgmod.load(), sock)
     c = Client(sock)
     try:
         return run(a, c)

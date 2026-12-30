@@ -28,6 +28,12 @@ class MpvError(RuntimeError):
     pass
 
 
+def has_user_systemd() -> bool:
+    return bool(shutil.which("systemd-run")) and (
+        subprocess.run(["systemctl", "--user", "show-environment"], capture_output=True).returncode == 0
+    )
+
+
 class MpvPlayer:
     # mpv's end-file event says why each entry ended
     end_reliability: Mapping[EndReason, Reliability] = {"natural": "exact", "skip": "exact", "error": "exact"}
@@ -35,7 +41,7 @@ class MpvPlayer:
     def __init__(self, config: Mapping[str, Any] | None = None) -> None:
         c = dict(config or {})
         self.sock_path = c.get("socket") or os.path.join(os.environ.get("XDG_RUNTIME_DIR", "/tmp"), "agentdj-mpv.sock")
-        self.spawn = c.get("spawn", "systemd-run")
+        self.spawn = c.get("spawn", "auto")
         self.unit = c.get("unit", "agentdj-mpv")
         self.args = [*BASE_ARGS, f"--volume={c.get('volume', 70)}", *c.get("args", [])]
         self.lock = threading.Lock()
@@ -59,9 +65,11 @@ class MpvPlayer:
             pass
         if self.spawn == "none":
             raise MpvError(f"no mpv listening on {self.sock_path}")
-        mpv = shutil.which("mpv") or "mpv"
+        mpv = shutil.which("mpv")
+        if mpv is None:
+            raise MpvError("mpv is not installed, or not on the PATH")
         argv = [mpv, *self.args, f"--input-ipc-server={self.sock_path}"]
-        if self.spawn == "systemd-run":
+        if self.spawn == "systemd-run" or (self.spawn == "auto" and has_user_systemd()):
             # a dead leftover unit would block the name; stopping a missing unit is harmless
             subprocess.run(["systemctl", "--user", "stop", self.unit], capture_output=True)
             subprocess.run(
@@ -201,3 +209,6 @@ class MpvPlayer:
 
     def add_volume(self, delta: int) -> None:
         self.cmd(["add", "volume", delta])
+
+    def get_volume(self) -> float | None:
+        return self.cmd(["get_property", "volume"])

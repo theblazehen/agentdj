@@ -1,14 +1,20 @@
 # agentdj
 
-An AI agent as your DJ. agentdj is a local daemon that plays music one track ahead and watches how
-you are doing: keyboard and mouse activity, the focused window, your face and posture on the
-webcam, sound in the room, and what you are typing about. When a pick is due it wakes your agent
-with a summary of how the last track went, and the agent queues the next song over MCP or the
-command line. Skips, likes and focus feed a per-track reward and a bandit over music lanes, so the
-agent has numbers to learn from, not only your complaints.
+An AI agent as your DJ. It picks one song ahead, tells you why, and learns from your skips, your likes
+and how you're doing.
 
-Status: v0.1, alpha. Linux only: the player is mpv, the catalog is YouTube Music, and the window
-sensor reads Hyprland.
+![The now-playing page: Teardrop by Massive Attack, the agent's reason for picking it, the next songs, recent plays with their feedback, and what the sensors report](launch/pictures/readme-hero.png)
+
+agentdj is a daemon on your own machine. It plays the music, and it can watch keyboard and mouse
+activity, the focused window, your face and posture on the webcam, and the sound in the room. When a
+pick is due, it wakes your agent with a summary of how the last song went. The agent queues the next
+one over MCP or the command line.
+
+Bring any agent that can call MCP tools or run shell commands. **[Install](#install)** ·
+**[Connect an agent](#connect-an-agent)** · **[What happens to your data](#privacy)**
+
+Status: v0.1, alpha. Linux only. It plays through mpv, finds songs on YouTube Music, and reads the
+focused window on Hyprland.
 
 ## What the agent sees
 
@@ -30,7 +36,8 @@ sensor raises, such as music talk overheard in the room.
 
 ## Privacy
 
-agentdj reads your keyboard, camera and microphone, so here is exactly what happens to that data.
+Every sensor is off until you turn it on. They can read your keyboard, camera and microphone, so here
+is exactly what happens to that data.
 
 - **Stored** in a SQLite file (`~/.local/share/agentdj/agentdj.db`): every 10 s, the numbers each
   sensor reports. Each sensor declares per field whether it is kept, kept for two days and then only
@@ -43,18 +50,20 @@ agentdj reads your keyboard, camera and microphone, so here is exactly what happ
   recorder.
 - **Sent off the machine**: searches and stream requests to YouTube Music, model downloads on first
   use, and every wake to your agent. If your agent runs on a hosted model, the wake text (track
-  summaries, window titles, overheard lines) goes to that provider.
+  summaries, app names, overheard lines) goes to that provider. Window titles are left out unless you
+  set `include_titles`.
 
 ## Install
 
 Needs Python 3.12 or newer and `mpv` on the PATH.
 
 ```sh
-uv tool install 'agentdj[face,audio,typing] @ git+https://github.com/theblazehen/agentdj'
+uv tool install git+https://github.com/theblazehen/agentdj
+agentdj doctor     # checks mpv, YouTube Music and your sensors, and says how to fix what's missing
 ```
 
-Leave out the extras you don't want; the core alone runs the player, the catalog, the CLI and the
-MCP server.
+That runs the player, the now-playing page, the CLI and the MCP server. Sensors that need more come as
+extras, e.g. `uv tool install 'agentdj[face,audio,typing] @ git+https://github.com/theblazehen/agentdj'`:
 
 | extra | for | also needs |
 |---|---|---|
@@ -72,12 +81,20 @@ analyzer expects the MTG model files (`discogs-effnet-bs64-1.pb`, the heads list
 ## Quick start
 
 ```sh
-agentdj daemon &                           # starts mpv and the sensors
+agentdj daemon &                           # starts mpv
 agentdj queue "teardrop massive attack"    # the first pick
-agentdj wait                               # blocks until the next wake
+agentdj web                                # the now-playing page, at http://127.0.0.1:8765
 ```
 
-Then [connect an agent](#connect-an-agent), or keep answering wakes yourself.
+Then [connect an agent](#connect-an-agent) and ask it to be your DJ.
+
+If a song won't load, YouTube probably wants to know you're not a bot. Set `cookies_from_browser`
+[below](#configure).
+
+### On your phone
+
+`agentdj web --host 0.0.0.0` prints a link with a token in it. Open that link on a phone or tablet in
+the same network, and it becomes a remote.
 
 ## Configure
 
@@ -86,14 +103,17 @@ Then [connect an agent](#connect-an-agent), or keep answering wakes yourself.
 
 ```toml
 [sensors]
-enabled = ["input", "window", "face", "mic", "playback", "typing"]
+enabled = ["input", "window", "face", "mic", "playback", "typing"]   # none by default
+
+[sensors.window]
+include_titles = true   # also tell the agent window titles, not only which app has focus
 
 [sensors.face]
 device = "/dev/video0"
 
 [player.mpv]
 volume = 70
-spawn = "systemd-run"   # mpv as its own user unit, so restarting the daemon keeps the music going
+spawn = "auto"          # mpv as its own systemd user unit if there is one, so it outlives the daemon
 args = []                # extra mpv arguments, e.g. an MPRIS script
 
 [catalog.ytmusic]
@@ -132,7 +152,7 @@ The daemon prints `WAKE kind | text` lines on stdout and logs on stderr.
 ## Use the CLI
 
 ```sh
-agentdj status                          # what plays, what's next, recent track summaries
+agentdj status                          # what plays, what's next, recent track summaries (--json)
 agentdj queue "voodoo people prodigy"   # search; refuses a hit whose artist isn't in the query
 agentdj queue "dQw4w9WgXcQ"             # an 11-character videoId: queued without search
 agentdj queue "opus prydz" --pick 1 --tag probe --why "long build"
@@ -160,6 +180,10 @@ bind = SUPER, bracketright, exec, ~/.local/bin/dj-menu
 
 ## Connect an agent
 
+Give your agent [the DJ skill](skills/agentdj/SKILL.md). It explains the loop, how to pick, and what to
+learn from. For agents that read skills from a folder, copy `skills/agentdj` there. For others, paste it
+into the prompt.
+
 The MCP server runs on stdio and talks to the daemon over its socket:
 
 ```sh
@@ -168,12 +192,12 @@ agentdj mcp --claude-channel   # also push wakes as Claude Code channel events
 ```
 
 Tools: `status`, `queue`, `search`, `analyze`, `similar`, `history`, `feedback`, `skip`, `pause`,
-`volume`, `wait`, `block`. Resources: `agentdj://plays/recent`, `agentdj://notes`.
+`volume`, `wait`, `block`, `slate`, `requests`. Resources: `agentdj://plays/recent`, `agentdj://notes`.
 
 Wakes reach the agent in one of three ways:
 
 - **Any MCP client**: call the `wait` tool in a loop. It returns the new wakes, or "nothing yet"
-  after at most about five minutes, so client tool deadlines never hit. Clients that handle custom
+  after at most about five minutes. Clients that handle custom
   notifications also get `notifications/agentdj/wake` with `{id, t, kind, text}`.
 - **Claude Code**: register the server with the channel flag, e.g. in `.mcp.json`:
 

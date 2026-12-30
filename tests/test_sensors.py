@@ -69,7 +69,7 @@ def test_input_counts_and_timing():
 
 
 def test_window_time_shares_and_switches(monkeypatch):
-    w = WindowSensor({})
+    w = WindowSensor({"include_titles": True})
     w.mark = 0.0
     for line, now in [
         ("activewindow>>firefox,Docs", 0.0),
@@ -253,3 +253,11 @@ def test_analyzer_takes_video_ids_starting_with_a_hyphen():
     argv = EssentiaAnalyzer({"models": "/m"}).argv("-xyzxyzxyz1", "https://a/b")
     a = parse_args(argv[argv.index("agentdj.analyzers.essentia") + 1 :])
     assert (a.video_id, a.url, a.models) == ("-xyzxyzxyz1", "https://a/b", "/m")
+
+
+def test_window_titles_are_left_out_unless_asked_for():
+    w = WindowSensor({})
+    w.mark = 0.0
+    w.event("activewindow>>firefox,Your bank balance", 0.0)
+    w.event("activewindow>>kitty,vim", 4.0)
+    assert w.take()["titles"] == {}

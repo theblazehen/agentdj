@@ -965,9 +965,8 @@ class Daemon:
 
     def api_history(self, n: int = 10) -> dict:
         plays = self.store.plays(limit=n)
-        return {
-            "plays": [{"id": s["id"], "start": s["start"], "line": summ.fmt_summary(s, self._describe)} for s in plays]
-        }
+        fields = ("id", "start", "title", "artist", "tag", "why", "length", "heard", "ended", "feedback", "kpm")
+        return {"plays": [{k: s.get(k) for k in fields} | {"line": summ.fmt_summary(s, self._describe)} for s in plays]}
 
     def api_feedback(self, kind: str, text: str = "", skip: bool = False) -> Any:
         if kind not in ("like", "dislike", "say"):
@@ -1016,6 +1015,10 @@ class Daemon:
         lb = self.store.last_bucket()
         with self.lock:
             failed = sorted(self.failed.values())
+        volume = None
+        if self.player_ok:
+            with contextlib.suppress(Exception):  # it went away since the last tick
+                volume = self.player.get_volume()
         return {
             "t": time.time(),
             "player": st and {"status": st.status, "key": st.title, "pos": st.pos, "length": st.length},
@@ -1023,7 +1026,13 @@ class Daemon:
             "upcoming": [loaded.get(u, {}).get("key", "?") for u in st.ahead] if st else [],
             "pick": self.store.pick(),
             "requests": self.store.requests(),
-            "play": cur and {k: v for k, v in cur.items() if k != "url"},
+            "play": cur
+            and {
+                **{k: v for k, v in cur.items() if k != "url"},
+                "features": self.store.features(cur["video_id"]),
+                "feedback": self.store.feedback_for(cur["id"]),
+            },
+            "volume": volume,
             "last_key": self.last_key,
             "camera_ok": self.live.get("camera_ok"),
             "present": self.live.get("present"),
