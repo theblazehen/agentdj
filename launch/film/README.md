@@ -1,12 +1,12 @@
 # The launch film
 
-A 30-second video in two versions, a turntable and a radio, drawn in Blender. Both show the real web page, with a
-conversation and song picks written for the film.
+A 30-second video of a turntable, drawn in Blender. It shows the real web page, with a conversation and song picks
+written for the film.
 
 ```sh
 uv run launch/film/textures.py out/tex spleen-8x16.bdf     # sleeves, pages, display (CHROMIUM=/path if needed)
-uv run launch/film/sound.py songs out/film.wav --version radio     # or turntable
-blender -b --python launch/film/radio.py -- out/tex out/frames --range 0:900 --samples 18     # or scene.py, --samples 16
+uv run launch/film/sound.py songs out/film.wav
+blender -b --python launch/film/scene.py -- out/tex out/frames
 ffmpeg -framerate 30 -i out/frames/%04d.png -i out/film.wav -c:v libx264 -crf 16 -pix_fmt yuv420p -c:a aac -b:a 256k -shortest out/agentdj.mp4
 ```
 

@@ -47,7 +47,8 @@ def scenario(name: str) -> dict:
         now_playing(d, name)
     for i, previous in enumerate(reversed(history)):
         p = T.TRACKS[previous]
-        start -= p[4]
+        heard = p[4] if previous in ("a", "e", "f") else p[3]  # the others played to the end
+        start -= heard
         d["recent"].append(
             dict(
                 id=i,
@@ -56,7 +57,7 @@ def scenario(name: str) -> dict:
                 artist=p[2],
                 tag="",
                 why=p[5],
-                heard=p[4],
+                heard=heard,
                 length=p[3],
                 ended="skip" if previous in ("e", "f") else "",
                 feedback=[SPOKEN] if previous == "a" else [],

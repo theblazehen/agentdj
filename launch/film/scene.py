@@ -91,7 +91,7 @@ def emissive(name: str, strength: float, gloss=True):
 
 
 def materials(body_color="#a99d89", brass_color="#d79a3c"):
-    """Shared finishes for the deck, radio and room."""
+    """Shared finishes for the deck and room."""
     BODY, body = principled("champagne anodised aluminium", body_color, 0.37, 0.72, bump=0.085, scale=330)
     body.inputs["Anisotropic"].default_value = 0.38
 
@@ -647,32 +647,37 @@ def tablet(m, tex):
     spots = json.loads((tex / "spots.json").read_text())
     on = [(FIRST, 0)] + [(c["new"], c["land"]) for c in T.CHANGES]
 
-    def tabpoint(px, py):
-        """World position of a point on the 1440 x 900 page."""
-        return tab.matrix_world @ Vector(((px / 1440 - 0.5) * TW, 0, (0.5 - py / 900) * TH))
+    def pose(t):
+        """Where the tablet stands: behind the deck, or raised clear of it while the page fills the shot."""
+        return (-0.35, 2.42, 2.75 if shot_at(t) in ("page", "click") else 1.34)
 
     def page_camera(t):
-        shot = shot_at(t)
-        since = t - SHOTS[shot]
-        if shot == "page":
-            box = spots["d-why"]
-            x = ease(t, SHOTS["page"], SHOTS["deck2"])
-            tgt = tabpoint(box["x"] + box["width"] * 0.41, box["y"] + 37 - 6 * x)
-            c = tgt + Vector((0.12 - 0.07 * x, -1.72 + 0.07 * x, 0.29))
-            return look(c, tgt), 52, tgt, 6.3
-        box = spots["f-skip"]
-        tgt = tabpoint(box["x"] + 12, box["y"] + 6)
-        c = tgt + Vector((0.07, -0.94 + 0.09 * since, 0.16))
-        return look(c, tgt), 56, tgt, 5.6
+        """Straight on to the page, framing a width and a centre in pixels of the 1440 x 900 page."""
+        lens = 52
+        if shot_at(t) == "page":
+            x = ease(t, T.LOCK_AT + 180 / T.LOCK_BPM, T.LOCK_AT + 265 / T.LOCK_BPM)
+            drift = (t - SHOTS["page"]) / (SHOTS["needle"] - SHOTS["page"])
+            width = 1880 * (864 / 1880) ** x * (1 - 0.03 * drift)
+            near = (1880 - 1880 * (864 / 1880) ** x) / (1880 - 864)
+            px, py, yaw = 720 - 272 * near, 450 - 145 * near, math.radians(7) * (1 - near)
+        else:
+            width = 880 - 28 * (t - SHOTS["click"])
+            px, py, yaw = 448, 328, 0
+        frame = Matrix.Translation(pose(t)) @ tab.rotation_euler.to_matrix().to_4x4()
+        tgt = frame @ Vector(((px / 1440 - 0.5) * TW, 0, (0.5 - py / 900) * TH))
+        away = width / 1440 * TW * lens / 36
+        c = tgt + frame.to_3x3() @ Vector((math.sin(yaw), -math.cos(yaw), 0)) * away
+        return look(c, tgt), lens, tgt, 5.6
 
     def cursor_at(t):
         """Pointer position on the page, in page pixels."""
         b = spots["f-skip"]
-        end = (b["x"] + b["width"] * 0.68, b["y"] + b["height"] * 0.68)
+        end = (b["x"] + b["width"] * 0.55, b["y"] + b["height"] * 0.5)
         x = ease(t, SHOTS["click"], HOVER)
-        return end[0] + 57 * (1 - x), end[1] - 13 * (1 - x)
+        return end[0] + 170 * (1 - x), end[1] - 95 * (1 - x)
 
     def place(t):
+        tab.location = pose(t)
         cx, cy = cursor_at(t)
         showing = SHOTS["click"] <= t < SHOTS["fling"]
         ptr.location = ((cx / 1440 - 0.5) * TW, 0, (0.5 - cy / 900) * TH) if showing else (0, 1, 0)
@@ -696,11 +701,10 @@ def camera(t, tab):
     """Matrix, focal length, focus point, f-stop."""
     shot = shot_at(t)
     since = t - SHOTS[shot]
-    if shot in ("deck", "deck2", "deck3", "fling"):
+    if shot in ("deck", "deck3", "fling"):
         near, far = ((0, -7.78, 4.82), (0, -0.58, 0.50)), ((0, -8.20, 5.10), (0, -0.55, 0.54))
         x = {
             "deck": ease(t, 0, T.LOCK_AT),
-            "deck2": 0.18 + 0.42 * ease(t, SHOTS["deck2"], SHOTS["needle"]),
             "deck3": 0.25,
             "fling": 1 - ease(t, SHOTS["fling"], LAST["land"] + 0.8),
         }[shot]
@@ -773,7 +777,7 @@ def turntable(scene, tex):
     cam = camera_object(scene)
     order = json.loads((tex / "display.json").read_text())
     bpy.context.view_layer.update()
-    moving = [yaw, pitch, spin, cam, tab.ptr, *records.values()]
+    moving = [yaw, pitch, spin, cam, tab.obj, tab.ptr, *records.values()]
     cuts = {round(s * T.FPS) for _, s in T.SHOTS}
 
     def place(t):

@@ -3,9 +3,9 @@
 # requires-python = ">=3.12"
 # dependencies = ["numpy", "scipy", "soundfile", "pyloudnorm"]
 # ///
-"""The film's sound: seven songs, and the noises of the turntable or the radio that changes them.
+"""The film's sound: seven songs, and the noises of the turntable that plays them.
 
-uv run launch/film/sound.py TRACKS_DIR OUT.wav --version turntable|radio
+uv run launch/film/sound.py TRACKS_DIR OUT.wav
 
 TRACKS_DIR holds s1 to s7, each .wav or .mp3, and tracks.json:
 
@@ -37,7 +37,6 @@ N = int(T.END * SR)
 args = argparse.ArgumentParser()
 args.add_argument("tracks", type=Path)
 args.add_argument("out", type=Path)
-args.add_argument("--version", choices=("turntable", "radio"), default="turntable")
 args = args.parse_args()
 
 FILM, CEILING = -14.0, -1.7  # LUFS, dBTP
@@ -202,62 +201,6 @@ def pop():
     )
 
 
-def turntable():
-    for ch in T.CHANGES:
-        lock_in = ch["old"] == "d"
-        put(fx, ch["lift"] - 0.02, scratch(0.30 if lock_in else 0.15), 0.45 if lock_in else 0.30, 0.25)
-        if ch["throw"] == "camera":
-            near, size = PASS[ch["old"]]
-            sound = flyby(near, size)
-            put(fx, ch["eject"], sound, 0.42 * size**0.7, 0.7 * np.clip((tt(len(sound) / SR) - near) / 0.12, 0, 1))
-        else:
-            put(fx, ch["eject"], whoosh(0.42, 260, 2400), 0.60, -0.5)
-        put(fx, ch["land"] - 0.34, whoosh(0.34, 1800, 260), 0.22)
-        put(fx, ch["land"], thud(), 0.62)
-        put(fx, ch["land"] + 0.15, thud(0.2, 84, 0.3), 0.18)
-        if ch["needle"]:
-            d = ch["needle"] - ch["land"]  # the arm swings back in
-            put(fx, ch["land"], filt(noise(d), "bandpass", [300, 900]) * env(d, 0.1, 0.1), 0.035, 0.4)
-            put(fx, ch["needle"] - 0.015, pop(), 0.42, 0.1)
-            for dt in np.cumsum(rng.exponential(0.03, 40)):  # crackle of the lead-in groove
-                if ch["needle"] + dt < next(s for s in STOPS if s > ch["needle"]):
-                    crack = filt(noise(0.006), "highpass", 1800) * np.exp(-tt(0.006) * 900)
-                    level = 0.3 * np.exp(-2.5 * dt) * rng.uniform(0.3, 1)
-                    put(fx, ch["needle"] + dt, crack, level, rng.uniform(-0.6, 0.6))
-
-
-# ------------------------------------------------------------------ the radio
-
-
-def tuning(d, sweep):
-    """Static for d seconds. The dial moves for the first `sweep`, whistling as it nears and leaves stations."""
-    t = tt(d)
-    u = np.clip(t / sweep, 0, 1)
-    dial = u * u * (3 - 2 * u)
-    off = np.abs(dial[:, None] - [0.0, 0.3, 0.64, 1.0]).min(1)  # distance to the nearest station
-    hiss = filt(noise(d), "bandpass", [400, 4200])
-    crackle = filt((rng.random(len(t)) < 30 / SR) * rng.uniform(-1, 1, len(t)), "bandpass", [600, 4000])
-    static = 0.11 * hiss * (0.5 + 0.5 * np.minimum(1, off / 0.08)) + 0.6 * crackle
-    pitch = 9000 * off
-    whistle = 0.10 * np.sin(2 * np.pi * np.cumsum(pitch) / SR) * np.minimum(1, pitch / 150)
-    return (static + whistle) * env(d, 0.005, 0.005)
-
-
-def radio():
-    for ch in T.CHANGES:
-        lock = ch["needle"] or ch["land"]
-        d = lock - ch["lift"]
-        put(fx, ch["lift"], tuning(d, 0.35 if ch["throw"] == "camera" else d))  # the skips are quick flicks
-        t = tt(0.04)
-        snap = filt(noise(0.04), "bandpass", [1200, 4500]) * np.exp(-t * 260) + 0.5 * np.sin(
-            2 * np.pi * 180 * t
-        ) * np.exp(-t * 120)
-        put(fx, lock - 0.004, snap, 0.35)
-
-
-# ------------------------------------------------------------------ both
-
-
 def key(row):
     d = 0.05
     t = tt(d)
@@ -279,11 +222,30 @@ for at, row in T.keystrokes():
 click = filt(noise(0.03), "bandpass", [1800, 7000]) * np.exp(-tt(0.03) * 320)
 put(fx, T.CLICK, click, 0.8)
 put(fx, T.CLICK + 0.07, click, 0.4)
-if args.version == "turntable":
-    turntable()
+
+for ch in T.CHANGES:
+    lock_in = ch["old"] == "d"
+    put(fx, ch["lift"] - 0.02, scratch(0.30 if lock_in else 0.15), 0.45 if lock_in else 0.30, 0.25)
+    if ch["throw"] == "camera":
+        near, size = PASS[ch["old"]]
+        sound = flyby(near, size)
+        put(fx, ch["eject"], sound, 0.42 * size**0.7, 0.7 * np.clip((tt(len(sound) / SR) - near) / 0.12, 0, 1))
+    else:
+        put(fx, ch["eject"], whoosh(0.42, 260, 2400), 0.60, -0.5)
+    put(fx, ch["land"] - 0.34, whoosh(0.34, 1800, 260), 0.22)
+    put(fx, ch["land"], thud(), 0.62)
+    put(fx, ch["land"] + 0.15, thud(0.2, 84, 0.3), 0.18)
+    if ch["needle"]:
+        d = ch["needle"] - ch["land"]  # the arm swings back in
+        put(fx, ch["land"], filt(noise(d), "bandpass", [300, 900]) * env(d, 0.1, 0.1), 0.035, 0.4)
+        put(fx, ch["needle"] - 0.015, pop(), 0.42, 0.1)
+        for dt in np.cumsum(rng.exponential(0.03, 40)):  # crackle of the lead-in groove
+            if ch["needle"] + dt < next(s for s in STOPS if s > ch["needle"]):
+                crack = filt(noise(0.006), "highpass", 1800) * np.exp(-tt(0.006) * 900)
+                level = 0.3 * np.exp(-2.5 * dt) * rng.uniform(0.3, 1)
+                put(fx, ch["needle"] + dt, crack, level, rng.uniform(-0.6, 0.6))
+
 fx = 1.1 * room(fx, 0.8, 0.14, 4200)
-if args.version == "radio":  # after the room: this one comes out of a speaker
-    radio()
 
 # ------------------------------------------------------------------ mix
 

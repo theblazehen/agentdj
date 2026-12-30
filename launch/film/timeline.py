@@ -104,11 +104,10 @@ CHANGES = [
 # Shots: name, start.
 SHOTS = [
     ("deck", 0.0),
-    ("page", 13.8),
-    ("deck2", 16.6),
-    ("needle", 17.9),
+    ("page", 13.7),
+    ("needle", 17.95),
     ("deck3", 19.1),
-    ("click", 22.6),
+    ("click", 22.5),
     ("fling", 23.3),
 ]
 CLICK = 23.10  # on Skip, on the page of record "f"
