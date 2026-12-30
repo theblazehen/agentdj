@@ -17,8 +17,14 @@ anything else that can call MCP tools or run shell commands.
 
 ## Get started
 
-You need Linux, Python 3.12 or newer, [uv](https://docs.astral.sh/uv/) and [mpv](https://mpv.io/). Songs
-come from YouTube Music, and you don't need an account.
+Ask your agent:
+
+```text
+Install and set up https://github.com/theblazehen/agentdj for me
+```
+
+Or do it yourself. You need Linux, Python 3.12 or newer, [uv](https://docs.astral.sh/uv/) and
+[mpv](https://mpv.io/). Songs come from YouTube Music, and you don't need an account.
 
 **1. Install it and check your setup.** `doctor` says how to fix anything that's missing.
 
@@ -30,10 +36,13 @@ agentdj doctor
 **2. Play something.**
 
 ```sh
-agentdj daemon                             # keep this running
+agentdj daemon                             # keeps running, so leave it open
 agentdj queue "teardrop massive attack"    # in a second terminal
 agentdj web                                # the page above, at http://127.0.0.1:8765
 ```
+
+To start the daemon in the background whenever you log in, use
+[this systemd unit](docs/reference.md#run-it-in-the-background).
 
 **3. Hand over to your agent.** In Claude Code, add the tools and the skill that teaches it to DJ:
 
@@ -71,8 +80,8 @@ picked in time, agentdj replays something you've listened to before, so the musi
 
 ### Sensors
 
-Every sensor is off until you turn it on. Start with the two that come with the install, in
-`~/.config/agentdj/config.toml`:
+Every sensor is off until you turn it on. (Agents: ask which ones your user wants before you enable any.)
+Start with the two that come with the install, in `~/.config/agentdj/config.toml`:
 
 ```toml
 [sensors]

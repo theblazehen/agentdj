@@ -41,7 +41,9 @@ sensor_text_h = 6
 early_tags = ["probe", "explore"]   # tags whose early read (1 min in) wakes the agent
 ```
 
-To keep the daemon running, a user unit:
+## Run it in the background
+
+This systemd user unit starts the daemon when you log in:
 
 ```ini
 # ~/.config/systemd/user/agentdj.service
@@ -53,7 +55,8 @@ Restart=on-failure
 WantedBy=default.target
 ```
 
-The daemon prints `WAKE kind | text` lines on stdout and logs on stderr.
+Then run `systemctl --user enable --now agentdj`. The daemon prints `WAKE kind | text` lines on stdout and
+logs on stderr.
 
 ## Use the CLI
 
