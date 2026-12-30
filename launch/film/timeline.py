@@ -1,105 +1,138 @@
 """The film's timing and words, shared by the textures, the 3D scene and the sound.
 
-Every quote and reason is from a real play history. Times are seconds.
+The conversation is written for the film, and the songs are NoCopyrightSounds releases. Times are seconds.
 """
 
 FPS = 30
-END = 27.0
+END = 30.0
 FRAMES = round(END * FPS)
 COLS = 34  # display characters per line
 
 # (video_id, title, artist, length, position, why, key, bpm, valence, arousal, vocal_frac)
 TRACKS = {
     "a": (
-        "5dNP-a-XXx0",
-        "Overdrive",
-        "Lazerhawk",
-        271.0,
-        180.0,
-        "synthwave lane, instrumental: you asked for less loud singing",
-        "Bb minor",
-        134,
-        5.8,
-        6.7,
-        0.40,
+        "blank",
+        "Blank",
+        "Disfigure",
+        None,
+        61.0,
+        "Picking up where yesterday left off: loud and fast.",
+        "B minor",
+        140,
+        4.4,
+        6.9,
+        0.20,
     ),
     "b": (
-        "Qzp6Xigrts0",
-        "Sunset",
-        "The Midnight",
-        327.0,
+        "ht",
+        "Heroes Tonight",
+        "Janji, Johnning",
+        None,
         12.0,
-        "Lazerhawk 'too screechy'; smooth, warm synthwave, soft vocals (not loud)",
-        "F major",
-        114,
-        5.5,
-        5.7,
-        0.70,
+        "Too much for just waking up. Something lighter, with a soft start.",
+        "G# major",
+        129,
+        6.4,
+        5.2,
+        0.50,
     ),
     "c": (
-        "lXc8EHmFXOM",
-        "Glue",
-        "Bicep",
-        269.0,
-        39.0,
-        "after the dark midtempo run: a bit more lift; full play at high typing 12-28",
-        "E minor",
-        130,
-        5.7,
-        5.9,
-        0.56,
+        "skyhigh",
+        "Sky High",
+        "Elektronomia",
+        None,
+        31.0,
+        "Coffee's in, so a brighter, bigger song in the same style.",
+        "D# major",
+        129,
+        6.9,
+        6.6,
+        0.20,
     ),
     "d": (
-        "ANyml48tjIU",
-        'OpenBSD 3.3 "Puff the Barbarian"',
-        "Ty Semaka",
-        234.0,
-        37.0,
-        "her comment 'openbsd w^x': the 3.3 release song, the release that shipped W^X",
-        "C minor",
-        82,
+        "symbolism",
+        "Symbolism",
+        "Electro-Light",
+        None,
+        74.0,
+        "143 keys/min in the same window for 20 minutes. Fast drums to hold the focus.",
+        "E major",
+        170,
+        5.8,
+        6.8,
+        0.20,
+    ),
+    "e": (
+        "royalty",
+        "Royalty",
+        "Egzod, Maestro Chives, Neoni",
+        None,
+        4.0,
+        "The focus is holding, so a good time to try something new.",
+        "E minor",
+        161,
+        3.6,
+        6.3,
+        0.80,
+    ),
+    "f": (
+        "cradles",
+        "Cradles",
+        "Sub Urban",
+        None,
+        13.0,
+        "That one got skipped, so a change of mood: slower and darker.",
+        "F minor",
+        80,
         3.4,
-        5.3,
-        0.79,
+        5.0,
+        0.70,
     ),
 }
 
 # Record changes: when the arm lifts, when the old record leaves, when the new one lands, when the needle drops.
+# throw: "away" slides the old record out of shot, "camera" flings it at the lens. "g" is the logo record.
 CHANGES = [
-    dict(old="a", new="b", lift=0.95, eject=1.15, land=1.85, needle=2.45),
-    dict(old="b", new="c", lift=6.35, eject=6.50, land=7.05, needle=7.55),
-    dict(old="c", new="d", lift=14.45, eject=14.65, land=15.35, needle=16.00),
-    dict(old="d", new="e", lift=20.95, eject=21.09, land=22.60, needle=None),
+    dict(old="a", new="b", lift=0.95, eject=1.15, land=1.85, needle=2.45, throw="away"),
+    dict(old="b", new="c", lift=5.75, eject=5.92, land=6.45, needle=6.95, throw="away"),
+    dict(old="c", new="d", lift=11.00, eject=11.17, land=11.75, needle=12.30, throw="away"),
+    dict(old="d", new="e", lift=20.20, eject=20.35, land=20.90, needle=21.20, throw="away"),
+    dict(old="e", new="f", lift=21.65, eject=21.75, land=22.20, needle=22.45, throw="camera"),
+    dict(old="f", new="g", lift=23.30, eject=23.40, land=25.30, needle=None, throw="camera"),
 ]
 
 # Shots: name, start.
 SHOTS = [
     ("deck", 0.0),
-    ("page", 8.8),
-    ("deck2", 12.2),
-    ("needle", 17.3),
-    ("deck3", 18.6),
-    ("click", 19.9),
-    ("fling", 20.9),
+    ("page", 13.8),
+    ("deck2", 16.6),
+    ("needle", 17.9),
+    ("deck3", 19.1),
+    ("click", 22.6),
+    ("fling", 23.3),
 ]
-CLICK = 20.65
+CLICK = 23.10  # on Skip, on the page of record "f"
 
 # Display lines: (start, line, text, characters per second or None for all at once)
 TEXT = [
-    (-0.80, 0, "you: too screechy", 22),
-    (1.30, 1, "dj:  smooth, warm synthwave", 34),
-    (4.80, 0, "typing: 143 keys/min", 26),
-    (4.80, 1, "", None),
-    (5.70, 1, "dj:  a bit more lift", 34),
-    (12.20, 1, "", None),
-    (12.35, 0, "you: ooh openbsd w^x", 17),
-    (14.15, 1, "dj:  the release that shipped W^X", 34),
-    (16.00, 0, 'OpenBSD 3.3 "Puff the Barbarian"', None),
-    (20.90, 0, "you: dislike", None),
-    (20.90, 1, "", None),
-    (22.30, 0, "", None),
-    (22.75, 0, "agentdj: an AI agent as your DJ", 48),
-    (23.45, 1, "github.com/theblazehen/agentdj", 48),
+    (-1.35, 0, "you: too much, i just woke up", 22),
+    (1.30, 1, "dj:  easing you in", 34),
+    (4.30, 0, "you: coffee's in. more energy", 22),
+    (4.30, 1, "", None),
+    (5.80, 1, "dj:  turning it up", 34),
+    (9.30, 0, "typing: 143 keys/min", 24),
+    (9.30, 1, "", None),
+    (11.10, 1, "dj:  locked in. keeping it fast", 34),
+    (20.20, 0, "dj:  trying something new", 34),
+    (20.20, 1, "", None),
+    (21.60, 1, "you: skip", None),
+    (23.30, 0, "you: skip, skip", None),
+    (23.30, 1, "", None),
+    (24.10, 1, "dj:  two skips. something familiar", 34),
+    (26.20, 0, "", None),
+    (26.20, 1, "", None),
+    (26.35, 0, "agentdj: an AI agent as your DJ", 48),
+    (27.05, 1, "github.com/theblazehen/agentdj", 48),
 ]
 
 
@@ -127,12 +160,13 @@ def keystrokes() -> list[tuple[float, int]]:
     ]
 
 
-# The OpenBSD 3.3 song enters on its first downbeat; these are its beats, measured from the recording.
-SONG_AT, SONG_IN = 16.0, 5.34
-BEATS = [SONG_AT + b - SONG_IN for b in (5.34, 5.80, 6.25, 6.71, 7.11, 7.55, 8.13, 8.59, 9.04, 9.50, 10.00)]
+# The lock-in track is cut to start on a downbeat, so lights and cuts can follow it. It runs at 170 bpm; following
+# every second beat keeps the lights well under three changes a second.
+LOCK_AT, LOCK_BPM = CHANGES[2]["needle"], 85
+BEATS = [LOCK_AT + i * 60 / LOCK_BPM for i in range(int((CHANGES[3]["lift"] - LOCK_AT) * LOCK_BPM / 60) + 1)]
 
 
 def beat(t: float) -> tuple[int, float]:
-    """Which beat of the song is sounding, and how many seconds ago it hit."""
+    """Which beat of the lock-in track is sounding, and how many seconds ago it hit."""
     i = max((i for i, b in enumerate(BEATS) if b <= t), default=0)
     return i, max(0.0, t - BEATS[i])
