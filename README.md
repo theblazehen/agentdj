@@ -71,7 +71,7 @@ picked in time, agentdj replays something you've listened to before, so the musi
 
 ### Sensors
 
-Every sensor is off until you turn it on. Start with the two that need nothing extra, in
+Every sensor is off until you turn it on. Start with the two that come with the install, in
 `~/.config/agentdj/config.toml`:
 
 ```toml
