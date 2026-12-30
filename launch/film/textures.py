@@ -145,7 +145,7 @@ def shoot(browser) -> None:
 
     flat = browser.new_page(viewport={"width": 1024, "height": 1024}, device_scale_factor=2)
     for name in TRACKS:
-        svg = re.sub(r"<text.*?</text>", "", (OUT / f"disc-{name}.svg").read_text(), flags=re.S)
+        svg = (OUT / f"disc-{name}.svg").read_text()
         # Crop to the record itself: r = 156 of the 360-unit sleeve.
         svg = svg.replace('viewBox="0 0 360 360"', 'viewBox="24 24 312 312" width="1024" height="1024"')
         flat.set_content(f"<style>body{{margin:0}}svg{{display:block;animation:none}}</style>{svg}")

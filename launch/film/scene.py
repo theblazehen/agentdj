@@ -1,6 +1,6 @@
 """The turntable film, built and rendered in headless Blender.
 
-blender -b --python launch/film/scene.py -- TEXTURES OUT [--frames 0,40,200 | --range 0:901] [--samples 16] [--scale 100] [--gpu]
+blender -b --python launch/film/scene.py -- TEXTURES OUT [--frames 0,40,200 | --range 0:901] [--samples 32] [--scale 100] [--gpu]
 """
 
 import argparse
@@ -18,13 +18,15 @@ from mathutils import Euler, Matrix, Vector
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import timeline as T
 
+SAMPLES = 32
+
 
 def parse_args():
     ap = argparse.ArgumentParser()
     ap.add_argument("textures", type=Path)
     ap.add_argument("out", type=Path)
     ap.add_argument("--frames")
-    ap.add_argument("--samples", type=int, default=16)
+    ap.add_argument("--samples", type=int, default=SAMPLES)
     ap.add_argument("--range")
     ap.add_argument("--scale", type=int, default=100)
     ap.add_argument("--gpu", action="store_true")
@@ -92,15 +94,15 @@ def emissive(name: str, strength: float, gloss=True):
 
 def materials(body_color="#a99d89", brass_color="#d79a3c"):
     """Shared finishes for the deck and room."""
-    BODY, body = principled("champagne anodised aluminium", body_color, 0.37, 0.72, bump=0.085, scale=330)
+    BODY, body = principled("champagne anodised aluminium", body_color, 0.37, 0.72, bump=0.008, scale=330)
     body.inputs["Anisotropic"].default_value = 0.38
 
-    METAL, metal = principled("turned steel", "#d9d6cf", 0.18, metal=1.0)
+    METAL, metal = principled("turned steel", "#d9d6cf", 0.245, metal=1.0)
     metal.inputs["Anisotropic"].default_value = 0.3
-    DARK, _ = principled("dark", "#1b1917", 0.5, bump=0.1, scale=300)
-    BRASS, _ = principled("brass", brass_color, 0.25, metal=1.0)
+    DARK, _ = principled("dark", "#1b1917", 0.5, bump=0.008, scale=300)
+    BRASS, _ = principled("brass", brass_color, 0.245, metal=1.0)
     RUBBER, _ = principled("rubber", "#0c0c0c", 0.75)
-    WALL, _ = principled("felt", "#292723", 0.9, bump=0.25, scale=95)
+    WALL, _ = principled("felt", "#292723", 0.9, bump=0.008, scale=95)
     TABLE, wood = principled("walnut", "#2e241d", 0.42, coat=0.13)
     tree = TABLE.node_tree
     grain = tree.nodes.new("ShaderNodeTexNoise")
@@ -125,7 +127,7 @@ def image(p: Path):
 
 def vinyl(name: str, tex: Path):
     """Printed sleeve under a clear lacquer with a circumferential cutting direction."""
-    m, n = principled(f"vinyl-{name}", "#14110d", 0.23, metal=0.18, coat=0.52)
+    m, n = principled(f"vinyl-{name}", "#14110d", 0.23, metal=0.18, coat=0.23)
     t = m.node_tree
     N = t.nodes.new
     tc, sep, ln = N("ShaderNodeTexCoord"), N("ShaderNodeSeparateXYZ"), N("ShaderNodeVectorMath")
@@ -146,11 +148,14 @@ def vinyl(name: str, tex: Path):
     tangent.direction_type, tangent.axis = "RADIAL", "Z"
     t.links.new(tangent.outputs[0], n.inputs["Tangent"])
     n.inputs["Anisotropic"].default_value = 0.82
-    n.inputs["Coat Roughness"].default_value = 0.16
+    # Scatter across the grooves. The lobe carries the sheen when the
+    # camera is too far away to resolve individual cuts in the lacquer.
+    n.inputs["Anisotropic Rotation"].default_value = 0.25
+    n.inputs["Coat Roughness"].default_value = 0.31
     # Leave the centre label uncut; vary groove gloss slowly across the side.
     mul, sine, mask, gap = N("ShaderNodeMath"), N("ShaderNodeMath"), N("ShaderNodeMapRange"), N("ShaderNodeMath")
     mul.operation, sine.operation, gap.operation = "MULTIPLY", "SINE", "MULTIPLY"
-    mul.inputs[1].default_value = 1320
+    mul.inputs[1].default_value = 730
     t.links.new(ln.outputs["Value"], mul.inputs[0])
     t.links.new(mul.outputs[0], sine.inputs[0])
     mask.inputs["From Min"].default_value, mask.inputs["From Max"].default_value = 0.47, 0.50
@@ -162,11 +167,11 @@ def vinyl(name: str, tex: Path):
     noise.inputs["Scale"].default_value = 46
     t.links.new(ln.outputs["Value"], noise.inputs["W"])
     rough = N("ShaderNodeMapRange")
-    rough.inputs["To Min"].default_value, rough.inputs["To Max"].default_value = 0.12, 0.38
+    rough.inputs["To Min"].default_value, rough.inputs["To Max"].default_value = 0.20, 0.38
     t.links.new(noise.outputs["Fac"], rough.inputs["Value"])
     t.links.new(rough.outputs[0], n.inputs["Roughness"])
     b = N("ShaderNodeBump")
-    b.inputs["Strength"].default_value, b.inputs["Distance"].default_value = 0.22, 0.002
+    b.inputs["Strength"].default_value, b.inputs["Distance"].default_value = 0.067, 0.002
     t.links.new(gap.outputs[0], b.inputs["Height"])
     t.links.new(b.outputs["Normal"], n.inputs["Normal"])
     t.links.new(b.outputs["Normal"], n.inputs["Coat Normal"])
@@ -654,15 +659,20 @@ def tablet(m, tex):
     def page_camera(t):
         """Straight on to the page, framing a width and a centre in pixels of the 1440 x 900 page."""
         lens = 52
+        whole, card = (1880, 720, 450), (1080, 464, 350)
         if shot_at(t) == "page":
             x = ease(t, T.LOCK_AT + 180 / T.LOCK_BPM, T.LOCK_AT + 265 / T.LOCK_BPM)
             drift = (t - SHOTS["page"]) / (SHOTS["needle"] - SHOTS["page"])
-            width = 1880 * (864 / 1880) ** x * (1 - 0.03 * drift)
-            near = (1880 - 1880 * (864 / 1880) ** x) / (1880 - 864)
-            px, py, yaw = 720 - 272 * near, 450 - 145 * near, math.radians(7) * (1 - near)
+            width = whole[0] * (card[0] / whole[0]) ** x
+            near = (whole[0] - width) / (whole[0] - card[0])
+            width *= 1 - 0.03 * drift
+            px, py, yaw = (
+                whole[1] + (card[1] - whole[1]) * near,
+                whole[2] + (card[2] - whole[2]) * near,
+                math.radians(7) * (1 - near),
+            )
         else:
-            width = 880 - 28 * (t - SHOTS["click"])
-            px, py, yaw = 448, 328, 0
+            width, px, py, yaw = card[0] - 28 * (t - SHOTS["click"]), card[1], card[2], 0
         frame = Matrix.Translation(pose(t)) @ tab.rotation_euler.to_matrix().to_4x4()
         tgt = frame @ Vector(((px / 1440 - 0.5) * TW, 0, (0.5 - py / 900) * TH))
         away = width / 1440 * TW * lens / 36
@@ -743,10 +753,10 @@ def area(name, loc, tgt, size, power, color="#ffffff"):
 
 def lighting(scene):
     soft = area("soft", (-4.2, -2.8, 5.6), (-0.3, 0, 0.8), (3.6, 2.6), 335, "#ffeede")
-    rim = area("rim", (4.2, 2.2, 3.6), (0, 0.2, 0.9), (1.2, 3.0), 430)
+    rim = area("rim", (4.2, 2.2, 3.6), (0, 0.2, 0.9), (1.5, 3.0), 430)
     back = area("back", (-3.8, 3.35, 1.9), (1.5, 4.6, 2.2), (0.8, 3.0), 315)
-    strip = area("strip", (-2.0, 3.12, 3.5), (-0.4, 0.2, 0.9), (1.25, 0.55), 62, "#e0ecff")
-    edge = area("edge", (-4.0, 0.34, 2.0), (0, 0, 1), (0.36, 2.6), 68, "#ffddb0")
+    strip = area("strip", (-2.0, 3.12, 2.95), (-0.4, 0.2, 0.9), (1.56, 0.55), 39, "#e0ecff")
+    edge = area("edge", (-4.0, 0.34, 2.0), (0, 0, 1), (0.45, 2.6), 68, "#ffddb0")
     fill = area("fill", (0.5, -8.6, 2.2), (0.3, -1.5, 2.4), (2.0, 1.2), 0, "#ffd9b0")
     world = bpy.data.worlds.new("world")
     scene.world, world.use_nodes = world, True
@@ -839,21 +849,29 @@ def curves(o):
     return [fc for layer in act.layers for st in layer.strips for bag in st.channelbags for fc in bag.fcurves]
 
 
-def render_settings(scene, samples=16, scale=100, gpu=False):
+def render_settings(scene, samples=SAMPLES, scale=100, gpu=False):
     r = scene.render
     r.engine = "CYCLES"
     r.resolution_x, r.resolution_y, r.resolution_percentage = 1920, 1080, scale
-    r.use_motion_blur, r.motion_blur_shutter = True, 0.5
+    r.use_motion_blur, r.motion_blur_shutter = True, 0.75
     r.use_persistent_data = True
     r.image_settings.file_format = "PNG"
     scene.view_settings.view_transform = "AgX"
     scene.view_settings.look = "AgX - Medium High Contrast"
     scene.cycles.samples = samples
-    scene.cycles.use_adaptive_sampling, scene.cycles.adaptive_threshold = True, 0.055
-    scene.cycles.adaptive_min_samples = 4
+    # Integrate bright edges spatially and over the shutter, never across
+    # output frames. Keep stochastic sampling correlated between frames.
+    scene.cycles.filter_width = 2.2
+    scene.cycles.use_animated_seed = False
+    scene.cycles.light_sampling_threshold = 0.0
+    scene.cycles.use_adaptive_sampling, scene.cycles.adaptive_threshold = True, 0.035
+    scene.cycles.adaptive_min_samples = min(16, samples)
     scene.cycles.use_denoising, scene.cycles.denoiser = True, "OPENIMAGEDENOISE"
+    # Don't guide the denoiser with the high-frequency groove normals.
+    scene.cycles.denoising_input_passes = "RGB_ALBEDO"
+    scene.cycles.denoising_prefilter = "ACCURATE"
     scene.cycles.max_bounces, scene.cycles.glossy_bounces, scene.cycles.diffuse_bounces = 3, 2, 1
-    scene.cycles.sample_clamp_indirect = 3
+    scene.cycles.sample_clamp_direct, scene.cycles.sample_clamp_indirect = 4.0, 0.8
     scene.cycles.caustics_reflective = scene.cycles.caustics_refractive = False
     if gpu:
         prefs = bpy.context.preferences.addons["cycles"].preferences
