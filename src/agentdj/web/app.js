@@ -3,6 +3,7 @@
 
   const POLL_MS = 1000;
   const RECENT_PREVIEW = 4;
+  const STALE_S = 90;
   const qs = new URLSearchParams(window.location.search);
   const mockState = qs.get("state");
   const statusUrl = mockState ? `/api/status?state=${encodeURIComponent(mockState)}` : "/api/status";
@@ -10,7 +11,6 @@
   const $ = (id) => document.getElementById(id);
 
   const el = {
-    connDot: $("status-dot"),
     connLabel: $("status-label"),
     volLevel: $("vol-level"),
     btnVolDown: $("btn-vol-down"),
@@ -20,9 +20,8 @@
     errorTitle: $("error-title"),
     errorDetail: $("error-detail"),
     btnRetry: $("btn-retry"),
+    layout: $("layout"),
     sleeveFrame: $("sleeve-frame"),
-    sourceLabel: $("source-label"),
-    trackTag: $("track-tag"),
     trackTitle: $("track-title"),
     trackArtist: $("track-artist"),
     featureLine: $("feature-line"),
@@ -44,14 +43,11 @@
     sayForm: $("say-form"),
     sayInput: $("say-input"),
     btnSay: $("btn-say"),
-    recentCount: $("recent-count"),
     btnRecentToggle: $("btn-recent-toggle"),
     recentList: $("recent-list"),
-    nextSourceMeta: $("next-source-meta"),
     nextSlot: $("next-slot"),
     failedBox: $("failed-box"),
     failedList: $("failed-list"),
-    reqCount: $("req-count"),
     btnClearReqs: $("btn-clear-reqs"),
     reqList: $("req-list"),
     queueForm: $("queue-form"),
@@ -78,6 +74,7 @@
   let inFlight = false;
   let msgTimer = null;
   let lastSleeveKey = "";
+  let lastRecentHtml = "";
   let showAllRecent = false;
 
   // ---------- Theme ----------
@@ -85,7 +82,7 @@
   function applyTheme(theme) {
     const t = theme === "light" ? "light" : "dark";
     document.documentElement.setAttribute("data-theme", t);
-    el.btnTheme.textContent = t === "dark" ? "Light" : "Dark";
+    el.btnTheme.textContent = t === "dark" ? "Light theme" : "Dark theme";
     lastSleeveKey = "";
     if (lastStatus) renderSleeve(lastStatus);
     try {
@@ -225,7 +222,6 @@
         secondary: `hsl(${safeSecond}, ${secS}%, ${secL}%)`,
         labelBg: `hsl(${baseHue}, ${Math.round(18 + vNorm * 14)}%, 95%)`,
         ink: `hsl(${baseHue}, 16%, 24%)`,
-        stamp: `hsl(${baseHue}, 12%, 40%)`,
       };
     }
 
@@ -246,7 +242,6 @@
       secondary: `hsl(${safeSecond}, ${secS}%, ${secL}%)`,
       labelBg: `hsl(${baseHue}, ${Math.round(26 + aNorm * 14)}%, ${Math.round(22 + vNorm * 6)}%)`,
       ink: `hsl(${baseHue}, 20%, 84%)`,
-      stamp: `hsl(${baseHue}, 14%, 64%)`,
     };
   }
 
@@ -274,6 +269,7 @@
           <circle cx="180" cy="180" r="3" fill="var(--sleeve-line)"/>
         </svg>
       `;
+      document.documentElement.style.removeProperty("--record");
       return;
     }
 
@@ -285,13 +281,13 @@
     const arousal = features && typeof features.arousal === "number" ? features.arousal : Math.max(1.5, Math.min(8.8, (dbfs + 38) / 3.3));
     const vocalFrac = features && typeof features.vocal_frac === "number" ? features.vocal_frac : 0;
     const keyName = (features && features.key) || "";
-    const isPaused = player.status === "paused";
 
     const cacheKey = `${seedStr}|${Math.round(tempo)}|${Math.round(arousal * 2)}|${Math.round(valence * 2)}|${keyName}|${isLight}`;
     if (cacheKey === lastSleeveKey) return;
     lastSleeveKey = cacheKey;
 
     const pal = sleevePalette(keyName, valence, arousal, h, isLight);
+    document.documentElement.style.setProperty("--record", pal.primary);
     const cx = 180;
     const cy = 180;
     const rad = (deg) => ((deg - 90) * Math.PI) / 180;
@@ -361,8 +357,6 @@
 
     const notchX = cx + 38 * Math.cos(rad(startDeg));
     const notchY = cy + 38 * Math.sin(rad(startDeg));
-    const stampLeft = `${Math.round(tempo)} bpm`;
-    const stampRight = keyName || (isPaused ? "Paused" : "");
 
     el.sleeveFrame.innerHTML = `
       <svg viewBox="0 0 360 360" role="img" aria-label="Generated acoustic sleeve">
@@ -382,30 +376,41 @@
           <circle cx="${notchX.toFixed(1)}" cy="${notchY.toFixed(1)}" r="3.5" fill="${pal.primary}"/>
           <circle cx="${cx}" cy="${cy}" r="7" fill="${pal.bg}" stroke="${pal.ink}" stroke-width="1.8"/>
         </g>
-        <text x="16" y="346" fill="${pal.stamp}" font-size="12" font-weight="500" font-family="Inter, sans-serif">${esc(stampLeft)}</text>
-        ${stampRight ? `<text x="344" y="346" text-anchor="end" fill="${pal.stamp}" font-size="12" font-weight="500" font-family="Inter, sans-serif">${esc(stampRight)}</text>` : ""}
       </svg>
     `;
   }
 
-  // ---------- Structured recent play helpers ----------
+  // ---------- Words for songs and plays ----------
 
-  function outcomeBadge(item) {
+  const REQUESTED = "Listener request"; // the reason the daemon gives songs asked for on this page
+
+  function byline(song) {
+    return song.artist ? `${song.title} by ${song.artist}` : song.title;
+  }
+
+  function songHtml(song) {
+    return `
+      <span class="song-title">${esc(song.title)}</span>
+      <span class="song-length num">${song.length ? mmss(song.length) : ""}</span>
+      <span class="song-artist">${esc(song.artist)}</span>`;
+  }
+
+  function saidIn(feedback) {
+    return (Array.isArray(feedback) ? feedback : [])
+      .filter((x) => String(x).startsWith("said:"))
+      .map((x) => String(x).slice(5).trim())
+      .filter(Boolean);
+  }
+
+  // Only what is out of the ordinary gets a word; a song that simply played gets none.
+  function outcome(item) {
     const fb = Array.isArray(item.feedback) ? item.feedback.map((x) => String(x).toLowerCase()) : [];
     const ended = String(item.ended || "").toLowerCase();
-    if (fb.includes("like")) {
-      return { label: "Liked", cls: "pill-pos" };
-    }
-    if (fb.includes("dislike") || ended === "dislike_skip") {
-      return { label: "Disliked", cls: "pill-neg" };
-    }
-    if (ended.includes("skip")) {
-      return { label: "Skipped", cls: "pill-neg" };
-    }
-    if (ended === "error") {
-      return { label: "Error", cls: "pill-warn" };
-    }
-    return { label: "Played", cls: "pill-neutral" };
+    if (fb.includes("like")) return { label: "Liked", cls: "is-good" };
+    if (fb.includes("dislike") || ended === "dislike_skip") return { label: "Disliked", cls: "is-bad" };
+    if (ended.includes("skip")) return { label: "Skipped", cls: "" };
+    if (ended === "error") return { label: "Failed to play", cls: "is-bad" };
+    return { label: "", cls: "" };
   }
 
   // ---------- Render ----------
@@ -427,406 +432,231 @@
     el.btnClearReqs.disabled = disabled;
   }
 
+  // Always announced to screen readers, but on screen only when something is wrong.
+  function setConnection(text, wrong) {
+    if (el.connLabel.textContent !== text) el.connLabel.textContent = text;
+    el.connLabel.classList.toggle("sr-only", !wrong);
+  }
+
+  function setWhy(text, label = "") {
+    el.whyText.textContent = text;
+    el.whyLabel.textContent = label;
+    el.whyLabel.hidden = !label;
+  }
+
   function renderStatus(s) {
     lastStatus = s;
+    el.layout.hidden = false;
     el.errorBanner.hidden = true;
 
     const player = s.player || null;
-    const play = s.play || null;
     const isPlaying = Boolean(player && player.status === "playing" && player.key);
     const isPaused = Boolean(player && player.status === "paused" && player.key);
     const hasTrack = isPlaying || isPaused;
 
     el.volLevel.textContent = typeof s.volume === "number" ? `${Math.round(s.volume)}%` : "--";
-
-    el.connDot.className = "status-dot";
-    if (!s.player_ok) {
-      el.connDot.classList.add("is-error");
-      el.connLabel.textContent = "Player unavailable";
-    } else if (isPlaying) {
-      el.connDot.classList.add("is-playing");
-      el.connLabel.textContent = "Playing";
-    } else if (isPaused) {
-      el.connDot.classList.add("is-paused");
-      el.connLabel.textContent = "Paused";
-    } else {
-      el.connLabel.textContent = "Idle";
-    }
+    if (s.player_ok) setConnection(isPlaying ? "Playing" : isPaused ? "Paused" : "Stopped", false);
+    else setConnection("Player unavailable", true);
 
     setControlsDisabled(false, hasTrack);
     renderSleeve(s);
-
-    if (hasTrack) {
-      const fallbackSplit = splitKey(player.key);
-      const title = (play && play.title) || fallbackSplit.title || player.key;
-      const artist = (play && play.artist) || fallbackSplit.artist || "";
-      el.trackTitle.textContent = title;
-      el.trackTitle.title = title;
-      el.trackArtist.textContent = artist || "Unknown artist";
-      el.trackArtist.title = artist;
-
-      const isAgent = Boolean(play && play.queued);
-      el.sourceLabel.textContent = isAgent ? "Agent pick" : "Fallback";
-      if (play && play.tag) {
-        el.trackTag.textContent = play.tag;
-        el.trackTag.hidden = false;
-      } else {
-        el.trackTag.hidden = true;
-      }
-
-      const f = play && play.features;
-      if (f && !f.error) {
-        const fParts = [];
-        if (typeof f.bpm === "number") fParts.push(`${Math.round(f.bpm)} bpm`);
-        if (f.key) fParts.push(f.key);
-        if (typeof f.vocal_frac === "number") {
-          fParts.push(f.vocal_frac < 0.05 ? "instrumental" : `vocals ${Math.round(f.vocal_frac * 100)}%`);
-        }
-        if (fParts.length > 0) {
-          el.featureLine.textContent = fParts.join(" · ");
-          el.featureLine.hidden = false;
-        } else {
-          el.featureLine.hidden = true;
-        }
-      } else {
-        el.featureLine.hidden = true;
-      }
-
-      if (play && play.why) {
-        el.whyBox.classList.remove("is-muted");
-        el.whyBox.classList.toggle("is-agent", isAgent);
-        el.whyLabel.textContent = isAgent ? "Why the agent picked this" : "Track note";
-        el.whyText.textContent = play.why;
-      } else {
-        el.whyBox.classList.add("is-muted");
-        el.whyBox.classList.remove("is-agent");
-        el.whyLabel.textContent = isAgent ? "Why the agent picked this" : "Fallback playback";
-        el.whyText.textContent = isAgent
-          ? "The agent queued this track without adding a reason."
-          : "Playing from the fallback pool until the agent sends a pick.";
-      }
-
-      const fbList = Array.isArray(play && play.feedback) ? play.feedback : [];
-      el.btnLike.classList.toggle("is-active-pos", fbList.includes("like"));
-      el.btnDislike.classList.toggle("is-active-neg", fbList.includes("dislike"));
-
-      const saidNotes = fbList
-        .filter((x) => String(x).startsWith("said:"))
-        .map((x) => String(x).slice(5).trim())
-        .filter(Boolean);
-      if (saidNotes.length > 0) {
-        el.playNotes.hidden = false;
-        el.playNotes.innerHTML = `<span>You told the DJ:</span> ${saidNotes.map((n) => `<span class="note-quote">"${esc(n)}"</span>`).join(" ")}`;
-      } else {
-        el.playNotes.hidden = true;
-      }
-
-      const pos = Number(player.pos || 0);
-      const len = Number(player.length || (play && play.length) || 0);
-      const heard = Number((play && play.heard) || 0);
-      const pct = len > 0 ? Math.max(0, Math.min(100, (pos / len) * 100)) : 0;
-      el.progressFill.style.width = `${pct.toFixed(2)}%`;
-      el.progressTrack.setAttribute("aria-valuenow", String(Math.round(pct)));
-      el.timePos.textContent = mmss(pos);
-      el.timeLen.textContent = mmss(len);
-
-      // Drop "Heard X:XX" unless it differs from position by more than 5s
-      const showHeard = heard > 0 && Math.abs(heard - pos) > 5;
-      if (isPaused && showHeard) {
-        el.progressNote.textContent = `Paused · heard ${mmss(heard)}`;
-      } else if (isPaused) {
-        el.progressNote.textContent = "Paused";
-      } else if (showHeard) {
-        el.progressNote.textContent = `Heard ${mmss(heard)}`;
-      } else {
-        el.progressNote.textContent = "";
-      }
-      el.btnPause.textContent = isPaused ? "Play" : "Pause";
-    } else {
-      el.sourceLabel.textContent = s.player_ok ? "Stopped" : "Player unavailable";
-      el.trackTag.hidden = true;
-      el.featureLine.hidden = true;
-      el.playNotes.hidden = true;
-      el.trackTitle.textContent = "Nothing playing";
-      el.trackTitle.title = "";
-      el.trackArtist.textContent = s.last_key ? `Last played: ${s.last_key}` : "Queue a song in Up next to start playback.";
-      el.whyBox.classList.add("is-muted");
-      el.whyBox.classList.remove("is-agent");
-      el.whyLabel.textContent = "Agent status";
-      el.whyText.textContent = s.player_ok
-        ? "Playback is idle. Queue a song in Up next to start playback."
-        : "The daemon cannot reach mpv right now.";
-      el.progressFill.style.width = "0%";
-      el.progressTrack.setAttribute("aria-valuenow", "0");
-      el.timePos.textContent = "0:00";
-      el.timeLen.textContent = "0:00";
-      el.progressNote.textContent = "";
-      el.btnPause.textContent = "Play";
-      el.btnLike.classList.remove("is-active-pos");
-      el.btnDislike.classList.remove("is-active-neg");
-    }
-
-    // Up next
-    const pick = s.pick;
-    const upcoming = Array.isArray(s.upcoming) ? s.upcoming : [];
-    if (pick) {
-      el.nextSourceMeta.textContent = pick.why === "Listener request" ? "Listener request" : "Agent pick";
-      const tagHtml = pick.tag ? `<span class="tag-chip">${esc(pick.tag)}</span>` : "";
-      const whyHtml = pick.why ? `<p class="next-why">${esc(pick.why)}</p>` : "";
-      const lenHtml = pick.length ? `<span class="req-len num">${mmss(pick.length)}</span>` : "";
-      el.nextSlot.innerHTML = `
-        <div class="next-card">
-          <div class="next-header">
-            <div class="next-title">${esc(pick.title)}</div>
-            ${lenHtml}
-          </div>
-          <div class="next-artist">${esc(pick.artist)}</div>
-          ${whyHtml}
-          ${tagHtml ? `<div class="next-tag-row">${tagHtml}</div>` : ""}
-        </div>
-      `;
-    } else if (upcoming.length > 0) {
-      const up = splitKey(upcoming[0]);
-      el.nextSourceMeta.textContent = "Fallback";
-      el.nextSlot.innerHTML = `
-        <div class="next-card">
-          <div class="next-header">
-            <div class="next-title">${esc(up.title)}</div>
-          </div>
-          ${up.artist ? `<div class="next-artist">${esc(up.artist)}</div>` : ""}
-          <p class="next-why">No agent pick queued yet. Loaded from fallback pool.</p>
-        </div>
-      `;
-    } else {
-      el.nextSourceMeta.textContent = "Empty";
-      el.nextSlot.innerHTML = `<div class="empty-slot">No agent pick queued yet.</div>`;
-    }
-
-    const failed = Array.isArray(s.failed) ? s.failed : [];
-    if (failed.length > 0) {
-      el.failedBox.hidden = false;
-      el.failedList.textContent = failed.join(", ");
-    } else {
-      el.failedBox.hidden = true;
-    }
-
-    const reqs = Array.isArray(s.requests) ? s.requests : [];
-    el.reqCount.textContent = String(reqs.length);
-    el.btnClearReqs.hidden = reqs.length === 0;
-    if (reqs.length === 0) {
-      el.reqList.innerHTML = `<div class="empty-slot">No songs queued behind the next pick.</div>`;
-    } else {
-      el.reqList.innerHTML = reqs
-        .map(
-          (r, i) => `
-          <div class="req-row">
-            <span class="req-idx num">${i + 1}.</span>
-            <div class="req-info">
-              <div class="req-title">${esc(r.title)}</div>
-              <div class="req-artist">${esc(r.artist)}</div>
-            </div>
-            <span class="req-len num">${r.length ? mmss(r.length) : ""}</span>
-          </div>`
-        )
-        .join("");
-    }
-
+    if (hasTrack) renderTrack(player, s.play || {}, isPaused);
+    else renderNoTrack(s);
+    renderQueue(s);
     renderSensors(s);
     renderRecent(s);
   }
 
+  function renderTrack(player, play, isPaused) {
+    const split = splitKey(player.key);
+    const title = play.title || split.title || player.key;
+    const artist = play.artist || split.artist || "";
+    el.trackTitle.textContent = title;
+    el.trackTitle.title = title;
+    el.trackArtist.textContent = artist;
+    el.trackArtist.title = artist;
+
+    if (play.why === REQUESTED) setWhy("You asked for this one.");
+    else if (play.why) setWhy(play.why, play.queued ? "Why the DJ picked it" : "");
+    else if (play.queued) setWhy("The DJ picked this without giving a reason.");
+    else setWhy("From your fallback songs, until the DJ picks one.");
+
+    const f = play.features && !play.features.error ? play.features : {};
+    const facts = [];
+    if (typeof f.bpm === "number") facts.push(`${Math.round(f.bpm)} bpm`);
+    if (f.key) facts.push(f.key);
+    if (typeof f.vocal_frac === "number") {
+      facts.push(f.vocal_frac < 0.05 ? "instrumental" : `${Math.round(f.vocal_frac * 100)}% vocals`);
+    }
+    el.featureLine.textContent = facts.join(", ");
+    el.featureLine.hidden = facts.length === 0;
+
+    const feedback = Array.isArray(play.feedback) ? play.feedback : [];
+    el.btnLike.setAttribute("aria-pressed", String(feedback.includes("like")));
+    el.btnDislike.setAttribute("aria-pressed", String(feedback.includes("dislike")));
+    const said = saidIn(feedback);
+    el.playNotes.hidden = said.length === 0;
+    el.playNotes.innerHTML = `You said ${said.map((x) => `<q>${esc(x)}</q>`).join(", ")}`;
+
+    const pos = Number(player.pos || 0);
+    const len = Number(player.length || play.length || 0);
+    const heard = Number(play.heard || 0);
+    const pct = len > 0 ? Math.max(0, Math.min(100, (pos / len) * 100)) : 0;
+    el.progressFill.style.width = `${pct.toFixed(2)}%`;
+    el.progressTrack.setAttribute("aria-valuenow", String(Math.round(pct)));
+    el.timePos.textContent = mmss(pos);
+    el.timeLen.textContent = len > 0 ? mmss(len) : "";
+    // The time heard matters to the DJ, and differs from the position after seeking.
+    el.progressNote.textContent = heard > 0 && Math.abs(heard - pos) > 5 ? `${mmss(heard)} heard` : "";
+    el.btnPause.textContent = isPaused ? "Play" : "Pause";
+  }
+
+  function renderNoTrack(s) {
+    el.trackTitle.textContent = "Nothing playing";
+    el.trackTitle.title = "";
+    el.trackArtist.textContent = s.last_key ? `Last played: ${byline(splitKey(s.last_key))}` : "";
+    setWhy(s.player_ok ? "Request a song under Up next to start." : "agentdj can't reach mpv, the program that plays the music.");
+    el.featureLine.hidden = true;
+    el.playNotes.hidden = true;
+    el.progressFill.style.width = "0%";
+    el.progressTrack.setAttribute("aria-valuenow", "0");
+    el.timePos.textContent = "";
+    el.timeLen.textContent = "";
+    el.progressNote.textContent = "";
+    el.btnPause.textContent = "Play";
+    el.btnLike.setAttribute("aria-pressed", "false");
+    el.btnDislike.setAttribute("aria-pressed", "false");
+  }
+
+  function renderQueue(s) {
+    const pick = s.pick;
+    const fallback = Array.isArray(s.upcoming) && s.upcoming[0];
+    const next = pick || (fallback && splitKey(fallback));
+    const why = !pick
+      ? "From your fallback songs, until the DJ picks one."
+      : pick.why === REQUESTED
+        ? "You asked for this one."
+        : pick.why;
+    el.nextSlot.innerHTML = next
+      ? `<div class="song-row">${songHtml(next)}</div>${why ? `<p class="next-why">${esc(why)}</p>` : ""}`
+      : `<p class="empty">The DJ hasn't picked the next song yet.</p>`;
+
+    const failed = Array.isArray(s.failed) ? s.failed : [];
+    el.failedBox.hidden = failed.length === 0;
+    el.failedList.textContent = failed.join(", ");
+
+    const reqs = Array.isArray(s.requests) ? s.requests : [];
+    el.btnClearReqs.hidden = reqs.length === 0;
+    el.reqList.hidden = reqs.length === 0;
+    el.reqList.innerHTML = reqs.map((r) => `<li class="song-row">${songHtml(r)}</li>`).join("");
+  }
+
   function renderRecent(s) {
     const recent = Array.isArray(s.recent) ? s.recent : [];
-    el.recentCount.textContent = `${recent.length}`;
-    if (recent.length > RECENT_PREVIEW) {
-      el.btnRecentToggle.hidden = false;
-      el.btnRecentToggle.textContent = showAllRecent ? "Show fewer" : `Show all ${recent.length}`;
-    } else {
-      el.btnRecentToggle.hidden = true;
-    }
-
+    el.btnRecentToggle.hidden = recent.length <= RECENT_PREVIEW;
+    el.btnRecentToggle.textContent = showAllRecent ? "Show fewer" : `Show all ${recent.length}`;
     if (recent.length === 0) {
-      el.recentList.innerHTML = `<div class="empty-slot">No completed plays recorded yet.</div>`;
+      el.recentList.innerHTML = `<p class="empty">Songs show up here once they've played.</p>`;
+      lastRecentHtml = "";
       return;
     }
 
-    const visible = showAllRecent ? recent : recent.slice(0, RECENT_PREVIEW);
-    const openIds = new Set(
-      Array.from(el.recentList.querySelectorAll("details[open]")).map((d) => d.getAttribute("data-id"))
-    );
-
-    el.recentList.innerHTML = visible
+    const html = (showAllRecent ? recent : recent.slice(0, RECENT_PREVIEW))
       .map((item) => {
-        const title = item.title || item.line || "Unknown track";
-        const artist = item.artist || "";
-        const badge = outcomeBadge(item);
-        const metaParts = [];
-        if (item.tag) metaParts.push(item.tag);
-        if (typeof item.kpm === "number" && Number.isFinite(item.kpm)) {
-          metaParts.push(`${Math.round(item.kpm)} keys/min`);
-        }
-        const fbList = Array.isArray(item.feedback) ? item.feedback : [];
-        for (const f of fbList) {
-          if (String(f).startsWith("said:")) {
-            const said = String(f).slice(5).trim();
-            if (said) metaParts.push(`"${said}"`);
-          }
-        }
-        const hasDur = typeof item.heard === "number" && typeof item.length === "number" && item.length > 0;
-        const durText = hasDur ? `${mmss(item.heard)} / ${mmss(item.length)}` : "";
-        const isOpen = openIds.has(String(item.id)) ? " open" : "";
-        const whyBlock = item.why ? `<p class="recent-why">${esc(item.why)}</p>` : "";
-        const rawBlock = item.line ? `<div>${esc(item.line)}</div>` : "";
+        const { label, cls } = outcome(item);
+        const said = saidIn(item.feedback);
+        const timed = typeof item.heard === "number" && typeof item.length === "number" && item.length > 0;
+        const whole = timed && item.heard >= item.length * 0.97;
+        const time = !timed ? "" : whole ? mmss(item.length) : `${mmss(item.heard)} of ${mmss(item.length)}`;
         return `
-          <details class="recent-item" data-id="${esc(item.id)}"${isOpen}>
-            <summary class="recent-summary">
-              <div class="recent-track">
-                <div class="recent-title-line">
-                  <span class="recent-title" title="${esc(title)}">${esc(title)}</span>
-                  ${artist ? `<span class="recent-artist" title="${esc(artist)}">${esc(artist)}</span>` : ""}
-                </div>
-                ${metaParts.length ? `<div class="recent-meta">${metaParts.map((m) => `<span>${esc(m)}</span>`).join("")}</div>` : ""}
-              </div>
-              <div class="recent-right">
-                ${durText ? `<span class="recent-dur num">${esc(durText)}</span>` : ""}
-                <span class="pill ${badge.cls}">${badge.label}</span>
-              </div>
+          <details class="recent-item" data-id="${esc(item.id)}">
+            <summary>
+              <span class="recent-song"><span class="recent-title">${esc(item.title || item.line || "Unknown song")}</span>
+                <span class="recent-artist">${esc(item.artist)}</span></span>
+              <span class="recent-outcome ${cls}">${label}</span>
+              <span class="recent-time num">${time}</span>
+              ${said.length ? `<span class="recent-said">${said.map((x) => `<q>${esc(x)}</q>`).join(", ")}</span>` : ""}
             </summary>
-            <div class="recent-detail">${whyBlock}${rawBlock}</div>
-          </details>
-        `;
+            <div class="recent-detail">
+              ${item.why ? `<p>${esc(item.why)}</p>` : ""}
+              ${item.line ? `<p>What the DJ reads: ${esc(item.line)}</p>` : ""}
+            </div>
+          </details>`;
       })
       .join("");
+    // Rewriting unchanged rows every second would take keyboard focus away from them.
+    if (html === lastRecentHtml) return;
+    const open = new Set(Array.from(el.recentList.querySelectorAll("details[open]"), (d) => d.dataset.id));
+    el.recentList.innerHTML = lastRecentHtml = html;
+    for (const d of el.recentList.querySelectorAll("details")) d.open = open.has(d.dataset.id);
+  }
+
+  function setSense(value, sub, text, note = "") {
+    value.textContent = text;
+    sub.textContent = note;
+    value.classList.toggle("is-absent", !note && /^(Not|No) /.test(text));
   }
 
   function renderSensors(s) {
     const b = s.last_bucket || null;
-    if (b && b.t && s.t) {
-      el.bucketAge.textContent = `Updated ${relAgo(s.t - b.t)}`;
-    } else {
-      el.bucketAge.textContent = "No recent sample";
-    }
+    const age = b && b.t && s.t ? s.t - b.t : null;
+    el.bucketAge.textContent = age == null ? "No readings yet" : age > STALE_S ? `Last reading ${relAgo(age)}` : "";
 
-    // Presence / Camera (plain-language what the agent is told)
-    el.sPresence.classList.remove("is-absent");
+    const idle = s.last_input_s_ago;
+    const usingIt = idle != null && idle <= 120;
     if (s.camera_ok === true) {
-      if (s.present) {
-        el.sPresence.textContent = "At desk";
-        el.sPresenceSub.textContent = "Camera sees you";
-      } else {
-        el.sPresence.textContent = "Away";
-        el.sPresenceSub.textContent = "No face in camera view";
-      }
-    } else if (s.camera_ok === false) {
-      el.sPresence.textContent = "Camera off";
-      el.sPresence.classList.add("is-absent");
-      el.sPresenceSub.textContent =
-        s.last_input_s_ago != null && s.last_input_s_ago <= 120 ? "Desk presence from keyboard" : "No webcam feed";
+      setSense(el.sPresence, el.sPresenceSub, s.present ? "At your desk" : "Away", s.present ? "" : "no face on camera");
+    } else if (usingIt) {
+      setSense(el.sPresence, el.sPresenceSub, "At your desk", "from your typing and mouse");
     } else {
-      const recentInput = s.last_input_s_ago != null && s.last_input_s_ago <= 120;
-      el.sPresence.textContent = recentInput ? "At desk" : "\u2014";
-      if (!recentInput) el.sPresence.classList.add("is-absent");
-      el.sPresenceSub.textContent = recentInput ? "From keyboard activity" : "Camera sensor off";
+      setSense(el.sPresence, el.sPresenceSub, s.camera_ok === false ? "No camera picture" : "Not sensed");
     }
 
-    // Input activity
-    el.sInput.classList.remove("is-absent");
+    const idleNote = idle != null && idle > 10 ? `idle for ${relAgo(idle).replace(" ago", "")}` : "";
     if (b && typeof b.keys === "number" && b.dur > 0) {
-      const kpm = Math.round((b.keys / b.dur) * 60);
-      el.sInput.textContent = `${kpm} keys/min`;
-      el.sInputSub.textContent =
-        s.last_input_s_ago != null
-          ? (s.last_input_s_ago <= 5 ? "Active now" : `Idle ${relAgo(s.last_input_s_ago).replace(" ago", "")}`)
-          : "";
-    } else if (s.last_input_s_ago != null) {
-      el.sInput.textContent = s.last_input_s_ago <= 10 ? "Active" : `Idle ${relAgo(s.last_input_s_ago).replace(" ago", "")}`;
-      el.sInputSub.textContent = "";
+      setSense(el.sInput, el.sInputSub, `${Math.round((b.keys / b.dur) * 60)} keys/min`, idleNote);
+    } else if (idle != null) {
+      setSense(el.sInput, el.sInputSub, idleNote ? `Idle for ${relAgo(idle).replace(" ago", "")}` : "Active");
     } else {
-      el.sInput.textContent = "\u2014";
-      el.sInput.classList.add("is-absent");
-      el.sInputSub.textContent = "Input sensor off";
+      setSense(el.sInput, el.sInputSub, "Not sensed");
     }
 
-    // Focused window (class only; window titles off by default)
-    el.sWindow.classList.remove("is-absent");
-    if (b && b.win && typeof b.win === "object") {
-      const entries = Object.entries(b.win).sort((a, c) => Number(c[1]) - Number(a[1]));
-      const total = entries.reduce((acc, [, v]) => acc + Number(v), 0);
-      if (entries.length > 0 && total > 0) {
-        const [topCls, topVal] = entries[0];
-        const share = Math.round((Number(topVal) / total) * 100);
-        el.sWindow.textContent = topCls;
-        el.sWindowSub.textContent =
-          typeof b.switches === "number" && b.switches > 0
-            ? `${share}% focus · ${b.switches} ${b.switches === 1 ? "switch" : "switches"}`
-            : `${share}% focus`;
-      } else {
-        el.sWindow.textContent = "\u2014";
-        el.sWindow.classList.add("is-absent");
-        el.sWindowSub.textContent = "No active window";
-      }
+    const windows = Object.entries((b && b.win) || {}).sort((x, y) => Number(y[1]) - Number(x[1]));
+    const total = windows.reduce((sum, [, v]) => sum + Number(v), 0);
+    if (total > 0) {
+      const share = Math.round((Number(windows[0][1]) / total) * 100);
+      setSense(el.sWindow, el.sWindowSub, windows[0][0], share < 100 ? `${share}% of the time` : "");
     } else {
-      el.sWindow.textContent = "\u2014";
-      el.sWindow.classList.add("is-absent");
-      el.sWindowSub.textContent = "Window sensor off";
+      setSense(el.sWindow, el.sWindowSub, "Not sensed");
     }
 
-    // Speaker audio & room
-    el.sAudio.classList.remove("is-absent");
-    const hasTempo = b && typeof b.tempo === "number";
-    const hasDbfs = b && typeof b.dbfs === "number";
-    const hasSpeech = b && typeof b.room_speech === "number" && b.room_speech >= 0.15;
-    if (hasTempo || hasDbfs) {
-      el.sAudio.textContent = hasTempo ? `${Math.round(b.tempo)} bpm` : `${b.dbfs.toFixed(1)} dBFS`;
-      const parts = [];
-      if (hasTempo && hasDbfs) parts.push(`${b.dbfs.toFixed(1)} dBFS`);
-      if (hasSpeech) parts.push("voice in room");
-      el.sAudioSub.textContent = parts.join(" · ");
-    } else if (hasSpeech) {
-      el.sAudio.textContent = "Voice in room";
-      el.sAudioSub.textContent = "Room mic active";
-    } else if (b && typeof b.mic_db === "number") {
-      el.sAudio.textContent = "Quiet room";
-      el.sAudioSub.textContent = b.playing === false ? "Playback stopped" : "Room mic active";
+    const voice = b && typeof b.room_speech === "number" && b.room_speech >= 0.15 ? "voices in the room" : "";
+    if (b && typeof b.tempo === "number") {
+      setSense(el.sAudio, el.sAudioSub, `${Math.round(b.tempo)} bpm`, voice);
+    } else if (b && typeof b.dbfs === "number") {
+      setSense(el.sAudio, el.sAudioSub, `${b.dbfs.toFixed(1)} dBFS`, voice);
+    } else if (voice) {
+      setSense(el.sAudio, el.sAudioSub, "Voices in the room");
     } else {
-      el.sAudio.textContent = "\u2014";
-      el.sAudio.classList.add("is-absent");
-      el.sAudioSub.textContent = b && b.playing === false ? "Playback stopped" : "Audio sensor off";
+      setSense(el.sAudio, el.sAudioSub, b && typeof b.mic_db === "number" ? "Quiet room" : "Not sensed");
     }
 
-    // Extra live / exec sensor readings
     const live = s.live && typeof s.live === "object" ? Object.entries(s.live) : [];
-    if (live.length > 0) {
-      el.sensorExtra.hidden = false;
-      el.sensorExtra.innerHTML = live
-        .map(([k, v]) => `<span class="extra-pair"><span>${esc(k)}</span> <strong class="num">${esc(typeof v === "object" ? JSON.stringify(v) : v)}</strong></span>`)
-        .join("");
-    } else {
-      el.sensorExtra.hidden = true;
-    }
+    el.sensorExtra.hidden = live.length === 0;
+    el.sensorExtra.innerHTML = live
+      .map(([k, v]) => `<div><dt>${esc(k)}</dt><dd class="num">${esc(typeof v === "object" ? JSON.stringify(v) : v)}</dd></div>`)
+      .join("");
   }
 
-  function renderUnreachable(reason) {
-    el.connDot.className = "status-dot is-error";
-    el.connLabel.textContent = "Offline";
+  function renderUnreachable(title, fix) {
+    setConnection("Offline", true);
     el.volLevel.textContent = "--";
     el.errorBanner.hidden = false;
-    el.errorTitle.textContent = "Daemon unreachable";
-    const stamp = lastGoodAt
-      ? `Last connected at ${lastGoodAt.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" })}.`
-      : "Start the daemon with `agentdj daemon`.";
-    el.errorDetail.textContent = reason ? `${reason}. ${stamp}` : stamp;
+    el.errorTitle.textContent = title;
+    el.errorDetail.textContent = lastGoodAt
+      ? `${fix} Last connected at ${lastGoodAt.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}.`
+      : fix;
     setControlsDisabled(true, false);
-    if (!lastStatus) {
-      el.sourceLabel.textContent = "Offline";
-      el.trackTitle.textContent = "Nothing playing";
-      el.trackArtist.textContent = "Local daemon is not responding.";
-      el.whyBox.classList.add("is-muted");
-      el.whyBox.classList.remove("is-agent");
-      el.whyLabel.textContent = "Connection status";
-      el.whyText.textContent = "Retrying automatically every second.";
-      renderSleeve(null);
-    }
   }
 
   // ---------- Networking ----------
@@ -834,19 +664,24 @@
   async function fetchStatus() {
     if (inFlight) return;
     inFlight = true;
+    let res;
+    let data;
     try {
-      const res = await fetch(statusUrl, { cache: "no-store" });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) {
-        renderUnreachable(data.error || `HTTP ${res.status}`);
-        return;
-      }
-      lastGoodAt = new Date();
-      renderStatus(data);
+      res = await fetch(statusUrl, { cache: "no-store" });
+      data = await res.json().catch(() => ({}));
     } catch {
-      renderUnreachable("Connection refused");
+      renderUnreachable("This page can't reach its server.", "Start it again with agentdj web.");
+      return;
     } finally {
       inFlight = false;
+    }
+    if (res.status === 503) {
+      renderUnreachable("Can't reach the daemon.", "Start it with agentdj daemon.");
+    } else if (!res.ok) {
+      renderUnreachable("The daemon returned an error.", `${data.error || `HTTP ${res.status}`}.`);
+    } else {
+      lastGoodAt = new Date();
+      renderStatus(data);
     }
   }
 
@@ -894,7 +729,6 @@
   el.btnSkip.addEventListener("click", async () => {
     try {
       await postApi("skip", { by: "listener" });
-      showActionMessage("Skipped to next track.");
       await fetchStatus();
     } catch (err) {
       showActionMessage(err.message, true);
@@ -904,7 +738,6 @@
   el.btnLike.addEventListener("click", async () => {
     try {
       await postApi("feedback", { kind: "like" });
-      showActionMessage("Liked. Recorded for the DJ.");
       await fetchStatus();
     } catch (err) {
       showActionMessage(err.message, true);
@@ -914,7 +747,6 @@
   el.btnDislike.addEventListener("click", async () => {
     try {
       await postApi("feedback", { kind: "dislike", skip: false });
-      showActionMessage("Disliked. Recorded for the DJ.");
       await fetchStatus();
     } catch (err) {
       showActionMessage(err.message, true);
@@ -924,7 +756,6 @@
   el.btnDislikeSkip.addEventListener("click", async () => {
     try {
       await postApi("feedback", { kind: "dislike", skip: true });
-      showActionMessage("Disliked and skipped.");
       await fetchStatus();
     } catch (err) {
       showActionMessage(err.message, true);
@@ -957,7 +788,7 @@
     try {
       await postApi("feedback", { kind: "say", text });
       el.sayInput.value = "";
-      showActionMessage(`Sent to DJ: "${text}"`);
+      showActionMessage("Sent to the DJ.");
       await fetchStatus();
     } catch (err) {
       showActionMessage(err.message, true);
@@ -983,7 +814,7 @@
             .map(
               (h) => `
               <button type="button" class="hit-btn" data-vid="${esc(h.videoId)}">
-                <span>${esc(h.title)} - ${esc(h.artist)}</span>
+                <span>${esc(byline(h))}</span>
                 <span class="num">${h.length ? mmss(h.length) : ""}</span>
               </button>`
             )
@@ -998,7 +829,7 @@
       const q = res.queued;
       el.queueFeedback.classList.remove("is-error");
       el.queueFeedback.textContent = q
-        ? `${res.after ? "Added to queue" : "Playing next"}: ${q.title} - ${q.artist}`
+        ? `${res.after ? "Added to the queue" : "Playing next"}: ${byline(q)}`
         : "Queued.";
       el.queueFeedback.hidden = false;
       await fetchStatus();
@@ -1025,7 +856,7 @@
     try {
       await postApi("requests", { clear: true });
       el.queueFeedback.classList.remove("is-error");
-      el.queueFeedback.textContent = "Cleared queued requests.";
+      el.queueFeedback.textContent = "Queue cleared.";
       el.queueFeedback.hidden = false;
       await fetchStatus();
     } catch (err) {

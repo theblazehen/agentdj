@@ -23,7 +23,7 @@ from urllib.parse import parse_qs, urlsplit
 
 from agentdj.api import ApiError, Client
 
-FONTS = ("inter-latin-400.woff2", "inter-latin-500.woff2", "inter-latin-600.woff2")
+FONTS = ("archivo-latin-wght.woff2",)
 FILES = {
     "/": ("index.html", "text/html; charset=utf-8"),
     "/style.css": ("style.css", "text/css; charset=utf-8"),
