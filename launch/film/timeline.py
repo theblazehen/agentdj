@@ -105,7 +105,7 @@ CHANGES = [
 SHOTS = [
     ("deck", 0.0),
     ("page", 13.7),
-    ("needle", 17.95),
+    ("needle", 17.96),
     ("deck3", 19.1),
     ("click", 22.5),
     ("fling", 23.3),
